@@ -19,17 +19,24 @@ def verify(session,eid,title,tokens,prices,roi):
         books={str(b['asset_id']):b for b in response.json()}
         if time.monotonic()-start>2: raise ValueError('SLOW_SNAPSHOT')
         costs=[]
+        fills=[]
+        stamps=[float(books[t]['timestamp']) for t in tokens]
+        now=time.time()*1000
+        record['strict_fresh']=all(0<=now-s<=5000 for s in stamps) and max(stamps)-min(stamps)<=2000
         for t in tokens:
             remaining=20.
             cost=0.
+            leg=[]
             for p,s in sorted((float(a['price']),float(a['size'])) for a in books[t]['asks']):
                 if not (0<p<1 and s>0 and math.isfinite(s)): continue
                 take=min(s,remaining)
                 cost+=p*take
+                leg.append((p,take))
                 remaining-=take
                 if remaining<=1e-9: break
             if remaining>1e-9: raise ValueError('INSUFFICIENT_DEPTH')
             costs.append(cost)
+            fills.append(leg)
         record['verified_snapshot_cost']=sum(costs)
         record['depth_gross_roi']=100*(20/sum(costs)-1)
         if sum(costs)>50: raise ValueError('STAKE_LIMIT')
@@ -42,7 +49,17 @@ def verify(session,eid,title,tokens,prices,roi):
             if not math.isfinite(rate) or rate<0: raise ValueError('INVALID_FEE')
             rates.append(rate)
         record['reported_base_fees']=rates
-        if any(r!=0 for r in rates): raise ValueError('FEE_FORMULA_UNVERIFIED')
+        # Scenario estimates only: API base_fee units are not established.
+        scenarios={}
+        for rate in (0.01,0.05):
+            fee=sum(round(q*rate*p*(1-p),5) for leg in fills for p,q in leg)
+            total=sum(costs)+fee
+            scenarios[str(rate)]=dict(fee_usdc=fee,net_roi=100*(20/total-1),total_cost=total)
+        record['fee_scenarios_unverified']=scenarios
+        if any(r!=0 for r in rates): raise ValueError('FEE_RATE_MAPPING_UNVERIFIED')
+        record['fee_usdc']=0
+        record['net_roi']=record['depth_gross_roi']
+        if not record['strict_fresh']: raise ValueError('STALE_BOOKS')
         record['reason']='PAYOUT_COMPLETENESS_UNVERIFIED'
     except ValueError as exc:
         record['reason']=str(exc)[:120]
