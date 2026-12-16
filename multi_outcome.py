@@ -34,11 +34,15 @@ def inspect_events(session):
     best=None
     checked=positive=stale=missing=depth_checked=depth_positive=0
     best_depth=None
+    snapshot_checked=0
+    snapshot_best=None
+    snapshot_positive=0
     batch_errors=0
     start=int(time.time()//60)*20%max(1,len(groups))
     selected=(groups[start:]+groups[:start])[:20]
     for eid,tokens in selected:
         try:
+            requested=time.monotonic()
             response=session.post("https://clob.polymarket.com/books",json=[{"token_id":t} for t in tokens],timeout=8)
             response.raise_for_status()
             books={str(b["asset_id"]):b for b in response.json()}
@@ -48,13 +52,18 @@ def inspect_events(session):
         try:
             now=time.time()*1000
             stamps=[float(books[t]["timestamp"]) for t in tokens]
-            if any(not 0<=now-s<=5000 for s in stamps) or max(stamps)-min(stamps)>2000:
-                stale+=1
-                continue
+            strict=all(0<=now-s<=5000 for s in stamps) and max(stamps)-min(stamps)<=2000
             prices=[min(float(a["price"]) for a in books[t]["asks"] if float(a["size"])>0 and 0<float(a["price"])<1) for t in tokens]
             roi=100*(1/sum(prices)-1)
         except (KeyError,ValueError,TypeError):
             missing+=1
+            continue
+        if time.monotonic()-requested<=2 and all(0<s<=now for s in stamps):
+            snapshot_checked+=1
+            snapshot_positive+=int(roi>0)
+            snapshot_best=roi if snapshot_best is None else max(snapshot_best,roi)
+        if not strict:
+            stale+=1
             continue
         checked+=1
         positive+=int(roi>0)
@@ -79,4 +88,4 @@ def inspect_events(session):
             depth_checked+=1
             depth_positive+=int(depth_roi>0)
             best_depth=depth_roi if best_depth is None else max(best_depth,depth_roi)
-    return dict(events_seen=len(all_events),attempted=len(selected),stale=stale,missing=missing,batch_errors=batch_errors,depth_checked=depth_checked,depth_positive_unverified=depth_positive,best_depth_gross_unverified=best_depth,candidate_events=len(groups),checked=checked,positive_unverified=positive,best_gross_unverified=best,observed_at=time.time())
+    return dict(snapshot_checked=snapshot_checked,snapshot_positive_unverified=snapshot_positive,snapshot_best_gross_unverified=snapshot_best,events_seen=len(all_events),attempted=len(selected),stale=stale,missing=missing,batch_errors=batch_errors,depth_checked=depth_checked,depth_positive_unverified=depth_positive,best_depth_gross_unverified=best_depth,candidate_events=len(groups),checked=checked,positive_unverified=positive,best_gross_unverified=best,observed_at=time.time())
