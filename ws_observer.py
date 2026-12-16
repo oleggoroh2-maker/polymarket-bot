@@ -8,16 +8,60 @@ class Observer:
     def __init__(self):
         self.lock=threading.Lock()
         self.ids=()
+        self.pairs={}
+        self.quotes={}
+        self.active={}
+        self.state_extra=dict(quote_tokens=0,paired_markets=0,gross_positive_events=0,best_live_gross=None,longest_observed_seconds=0)
         self.state=dict(connected=False,messages=0,books=0,changes=0,reconnects=0,last_message=None,subscribed=0)
         threading.Thread(target=self.run,daemon=True).start()
 
     def subscribe(self,markets):
         with self.lock:
+            self.pairs={str(t):(str(mid),str(ids[1-i])) for mid,ids in markets for i,t in enumerate(ids)}
             self.ids=tuple(sorted({str(t) for _,ids in markets for t in ids}))
 
     def status(self):
         with self.lock:
-            return dict(self.state)
+            return dict(self.state,**dict(self.state_extra,paired_markets=sum(1 for t,(mid,o) in self.pairs.items() if t<o and t in self.quotes and o in self.quotes)))
+
+    def update_quotes(self,event):
+        kind=event.get('event_type')
+        if kind=='book':
+            try:
+                asks=[float(x['price']) for x in event['asks'] if float(x['size'])>0]
+                changes=[{'asset_id':event['asset_id'],'best_ask':min(asks) if asks else 0}]
+            except (KeyError,ValueError,TypeError): return
+        elif kind=='price_change':
+            changes=event.get('price_changes',[])
+        else: return
+        now=time.monotonic()
+        affected=set()
+        for change in changes:
+            try:
+                token=str(change['asset_id'])
+                price=float(change['best_ask'])
+                if token not in self.pairs: continue
+                if 0<price<1: self.quotes[token]=(price,now)
+                else: self.quotes.pop(token,None)
+                affected.add(token)
+            except (KeyError,ValueError,TypeError): continue
+        for token in affected:
+            mid,other=self.pairs[token]
+            a,b=self.quotes.get(token),self.quotes.get(other)
+            if not a or not b or now-min(a[1],b[1])>5:
+                self.active.pop(mid,None)
+                continue
+            roi=100*(1/(a[0]+b[0])-1)
+            old=self.state_extra['best_live_gross']
+            self.state_extra['best_live_gross']=roi if old is None else max(old,roi)
+            if roi>0:
+                if mid not in self.active:
+                    self.active[mid]=now
+                    self.state_extra['gross_positive_events']+=1
+                self.state_extra['longest_observed_seconds']=max(self.state_extra['longest_observed_seconds'],round(now-self.active[mid],3))
+            else: self.active.pop(mid,None)
+        self.state_extra['quote_tokens']=len(self.quotes)
+
 
     def run(self):
         while True:
@@ -56,10 +100,14 @@ class Observer:
                             kind=event.get("event_type")
                             self.state["books"]+=int(kind=="book")
                             self.state["changes"]+=int(kind=="price_change")
+                            self.update_quotes(event)
             except Exception:
                 pass
             finally:
                 with self.lock:
+                    self.quotes.clear()
+                    self.active.clear()
+                    self.state_extra.update(quote_tokens=0,paired_markets=0)
                     self.state.update(connected=False,subscribed=0)
                     self.state["reconnects"]+=1
                 if ws:
