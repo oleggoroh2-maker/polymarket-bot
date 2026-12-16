@@ -9,8 +9,8 @@ def connect():
     db.execute('CREATE TABLE IF NOT EXISTS observations (id INTEGER PRIMARY KEY, ts REAL, payload TEXT)')
     return db
 
-def verify(session,eid,title,tokens,prices,roi):
-    record=dict(event_id=eid,title=title,tokens=tokens,prices=prices,gross_roi=roi,observed_at=time.time(),status='REJECTED')
+def verify(session,eid,title,tokens,prices,roi,source='rest'):
+    record=dict(source=source,event_id=eid,title=title,tokens=tokens,prices=prices,gross_roi=roi,observed_at=time.time(),status='REJECTED')
     try:
         time.sleep(.5)
         start=time.monotonic()
