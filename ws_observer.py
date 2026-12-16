@@ -132,3 +132,75 @@ class Observer:
                     try: ws.close()
                     except Exception: pass
             time.sleep(3)
+
+class MultiObserver(Observer):
+    def __init__(self):
+        self.groups={}
+        super().__init__()
+
+    def subscribe(self,groups):
+        with self.lock:
+            new={str(mid):tuple(map(str,ids)) for mid,ids in groups}
+            if new!=self.groups:
+                self.active.clear()
+            self.groups=new
+            self.pairs={t:True for ids in new.values() for t in ids}
+            self.ids=tuple(sorted(self.pairs))
+
+    def evaluate_groups(self,now):
+        fresh=positive=0
+        for mid,ids in self.groups.items():
+            quotes=[self.quotes.get(t) for t in ids]
+            if not all(q and now-q[1]<=5 for q in quotes):
+                self.active.pop(mid,None)
+                continue
+            fresh+=1
+            roi=100*(1/sum(q[0] for q in quotes)-1)
+            old=self.state_extra['best_live_gross']
+            self.state_extra['best_live_gross']=roi if old is None else max(old,roi)
+            if roi>0:
+                positive+=1
+                if mid not in self.active:
+                    self.active[mid]=now
+                    self.state_extra['gross_positive_events']+=1
+                self.state_extra['longest_observed_seconds']=max(self.state_extra['longest_observed_seconds'],round(now-self.active[mid],3))
+            else:
+                self.active.pop(mid,None)
+        return fresh,positive
+
+    def status(self):
+        with self.lock:
+            fresh,positive=self.evaluate_groups(time.monotonic())
+            return dict(self.state,**self.state_extra,fresh_groups=fresh,positive_groups=positive,groups=len(self.groups))
+
+    def update_quotes(self,event):
+        kind=event.get('event_type')
+        if kind not in ('book','price_change'): return
+        now=time.monotonic()
+        # Reject old or missing exchange timestamps; invalidate affected quotes.
+        try:
+            age=time.time()-float(event['timestamp'])/1000
+            valid=0<=age<=5
+        except (KeyError,ValueError,TypeError):
+            valid=False
+            age=0
+        if kind=='book':
+            try:
+                asks=[float(a['price']) for a in event['asks'] if float(a['size'])>0]
+                changes=[dict(asset_id=event['asset_id'],best_ask=min(asks) if asks else 0)]
+            except (KeyError,ValueError,TypeError): return
+        else:
+            changes=event.get('price_changes',[])
+        self.evaluate_groups(now)
+        for change in changes:
+            try:
+                t=str(change['asset_id'])
+                if t not in self.pairs: continue
+                p=float(change['best_ask'])
+                if valid and 0<p<1:
+                    self.quotes[t]=(p,now-age)
+                else:
+                    self.quotes.pop(t,None)
+            except (KeyError,ValueError,TypeError): continue
+        self.state_extra['quote_tokens']=len(self.quotes)
+        self.evaluate_groups(now)
