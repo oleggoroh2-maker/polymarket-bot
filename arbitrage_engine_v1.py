@@ -36,14 +36,14 @@ def levels(book):
                   if 0 < float(x["price"]) < 1 and float(x["size"]) > 0
                   and math.isfinite(float(x["size"])))
 
-def evaluate(a, b, min_roi=MIN_ROI):
+def evaluate(a, b, min_roi=MIN_ROI, reserve=RESERVE):
     a, b = levels(a), levels(b)
     i = j = 0
     shares = cost = 0.
     while i < len(a) and j < len(b):
         p, x = a[i]
         q, y = b[j]
-        unit = p + q + 2 * RESERVE
+        unit = p + q + 2 * reserve
         if unit > 1 / (1 + min_roi):
             break
         n = min(x, y)
@@ -55,7 +55,7 @@ def evaluate(a, b, min_roi=MIN_ROI):
     if cost < MIN_COST:
         return None
     return dict(shares=shares, estimated_cost=cost, estimated_profit=shares-cost,
-                estimated_roi_pct=100*(shares-cost)/cost, fee_reserve_per_leg=RESERVE)
+                estimated_roi_pct=100*(shares-cost)/cost, fee_reserve_per_leg=reserve)
 
 def discover(session):
     seen=set()
@@ -96,6 +96,11 @@ def scan(session, markets, counts):
                 counts['checked']+=1
                 aa,bb=levels(a),levels(b)
                 if aa and bb:
+                    gross=100*(1/(aa[0][0]+bb[0][0])-1)
+                    old=counts['best_gross_roi_pct']
+                    counts['best_gross_roi_pct']=gross if old is None else max(old,gross)
+                    for threshold in (0.5,1,2,3,5):
+                        if gross>=threshold: counts['gross_thresholds'][str(threshold)]+=1
                     roi=100*(1/(aa[0][0]+bb[0][0]+2*RESERVE)-1)
                     old=counts['best_quote_roi_pct']
                     counts['best_quote_roi_pct']=roi if old is None else max(old,roi)
@@ -110,6 +115,8 @@ def main():
     db.execute('CREATE TABLE IF NOT EXISTS samples (observed_at REAL, payload TEXT)')
     STATE['recent']=[json.loads(row[0]) for row in db.execute('SELECT payload FROM signals ORDER BY id DESC LIMIT 100')]
     STATE['opportunities']=db.execute('SELECT count(*) FROM signals').fetchone()[0]
+    db.execute('CREATE INDEX IF NOT EXISTS samples_time ON samples(observed_at)')
+    db.commit()
     Thread(target=serve,daemon=True).start()
     session=requests.Session()
     markets=[]
@@ -117,7 +124,7 @@ def main():
     seen={}
     while True:
         started=time.monotonic()
-        counts=dict(checked=0,stale=0,missing=0,best_quote_roi_pct=None)
+        counts=dict(checked=0,stale=0,missing=0,best_quote_roi_pct=None,best_gross_roi_pct=None,gross_thresholds={str(t):0 for t in (0.5,1,2,3,5)})
         error=None
         try:
             if started>=refresh:
@@ -136,14 +143,21 @@ def main():
                         STATE['recent']=( [dict(result,observed_at=time.time())]+STATE['recent'])[:100]
         except (requests.RequestException,ValueError,KeyError,TypeError) as exc:
             error=type(exc).__name__
+        windows={}
+        for hours in (1,24,72):
+            rows=db.execute("SELECT max(json_extract(payload,'$.best_gross_roi_pct')),max(json_extract(payload,'$.best_quote_roi_pct')) FROM samples WHERE observed_at>=?",(time.time()-hours*3600,)).fetchone()
+            windows[str(hours)]={k:max(v for v in (old,counts[field]) if v is not None) if old is not None or counts[field] is not None else None for k,old,field in zip(('gross','reserved'),rows,('best_gross_roi_pct','best_quote_roi_pct'))}
         with LOCK:
+            STATE['roi_windows']=windows
             STATE.update(counts,markets=len(markets),last_scan=time.time(),last_error=error)
             STATE['cycles']+=1
             STATE['errors']+=int(error is not None)
             summary={k:v for k,v in STATE.items() if k!='recent'}
+        db.execute('INSERT INTO samples VALUES (?,?)',(time.time(),json.dumps(summary)))
+        if summary['cycles']%120==1:
+            db.execute('DELETE FROM samples WHERE observed_at<?',(time.time()-7*86400,))
+        db.commit()
         if error or summary['cycles']%12==1:
-            db.execute('INSERT INTO samples VALUES (?,?)',(time.time(),json.dumps(summary)))
-            db.commit()
             print(json.dumps(summary),flush=True)
         time.sleep(max(0,5-(time.monotonic()-started)))
 
