@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import threading
+import requests
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -162,6 +163,14 @@ class ReadOnlyAPIHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        if path == "/api/arbitrage":
+            try:
+                response = requests.get("http://arbitrage-v1.railway.internal:8080/status", timeout=3)
+                response.raise_for_status()
+                self._send(200, {"ok": True, "report": response.json()})
+            except (requests.RequestException, ValueError):
+                self._send(503, {"ok": False, "error": "Scanner unavailable"})
+            return
         if path in {"/", "/dashboard"}:
             raw = DASHBOARD_PATH.read_bytes()
             self.send_response(200)
