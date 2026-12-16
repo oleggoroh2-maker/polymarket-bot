@@ -4,10 +4,17 @@ import requests
 import time
 
 def inspect_events(session):
-    events=session.get("https://gamma-api.polymarket.com/events",params={"active":"true","closed":"false","limit":100},timeout=10)
-    events.raise_for_status()
+    all_events={}
+    for offset in range(0,1000,100):
+        response=session.get("https://gamma-api.polymarket.com/events",params={"active":"true","closed":"false","limit":100,"offset":offset},timeout=10)
+        response.raise_for_status()
+        page=response.json()
+        if not isinstance(page,list): raise ValueError("unexpected events response")
+        for event in page:
+            all_events[str(event["id"])]=event
+        if len(page)<100: break
     groups=[]
-    for event in events.json():
+    for event in all_events.values():
         if event.get("negRisk") is not True or event.get("negRiskAugmented"): continue
         markets=event.get("markets",[])
         if not 3<=len(markets)<=30: continue
@@ -25,19 +32,51 @@ def inspect_events(session):
                 if len(set(tokens))==len(markets): groups.append((str(event["id"]),tokens))
         except (KeyError,ValueError,TypeError): continue
     best=None
-    checked=positive=0
-    for eid,tokens in groups[:20]:
-        response=session.post("https://clob.polymarket.com/books",json=[{"token_id":t} for t in tokens],timeout=8)
-        response.raise_for_status()
-        books={str(b["asset_id"]):b for b in response.json()}
+    checked=positive=stale=missing=depth_checked=depth_positive=0
+    best_depth=None
+    batch_errors=0
+    start=int(time.time()//60)*20%max(1,len(groups))
+    selected=(groups[start:]+groups[:start])[:20]
+    for eid,tokens in selected:
+        try:
+            response=session.post("https://clob.polymarket.com/books",json=[{"token_id":t} for t in tokens],timeout=8)
+            response.raise_for_status()
+            books={str(b["asset_id"]):b for b in response.json()}
+        except (requests.RequestException,ValueError,KeyError,TypeError):
+            batch_errors+=1
+            continue
         try:
             now=time.time()*1000
             stamps=[float(books[t]["timestamp"]) for t in tokens]
-            if any(not 0<=now-s<=5000 for s in stamps) or max(stamps)-min(stamps)>2000: continue
+            if any(not 0<=now-s<=5000 for s in stamps) or max(stamps)-min(stamps)>2000:
+                stale+=1
+                continue
             prices=[min(float(a["price"]) for a in books[t]["asks"] if float(a["size"])>0 and 0<float(a["price"])<1) for t in tokens]
             roi=100*(1/sum(prices)-1)
-        except (KeyError,ValueError,TypeError): continue
+        except (KeyError,ValueError,TypeError):
+            missing+=1
+            continue
         checked+=1
         positive+=int(roi>0)
         best=roi if best is None else max(best,roi)
-    return dict(candidate_events=len(groups),checked=checked,positive_unverified=positive,best_gross_unverified=best,observed_at=time.time())
+        # Equal quantity of 20 shares per outcome; diagnostic gross only.
+        costs=[]
+        for t in tokens:
+            remaining=20.0
+            cost=0.0
+            try:
+                levels=sorted((float(a["price"]),float(a["size"])) for a in books[t]["asks"] if 0<float(a["price"])<1 and float(a["size"])>0)
+                for price,size in levels:
+                    take=min(remaining,size)
+                    cost+=take*price
+                    remaining-=take
+                    if remaining<=1e-9: break
+            except (KeyError,ValueError,TypeError): break
+            if remaining>1e-9: break
+            costs.append(cost)
+        if len(costs)==len(tokens) and sum(costs)>0:
+            depth_roi=100*(20/sum(costs)-1)
+            depth_checked+=1
+            depth_positive+=int(depth_roi>0)
+            best_depth=depth_roi if best_depth is None else max(best_depth,depth_roi)
+    return dict(events_seen=len(all_events),attempted=len(selected),stale=stale,missing=missing,batch_errors=batch_errors,depth_checked=depth_checked,depth_positive_unverified=depth_positive,best_depth_gross_unverified=best_depth,candidate_events=len(groups),checked=checked,positive_unverified=positive,best_gross_unverified=best,observed_at=time.time())
