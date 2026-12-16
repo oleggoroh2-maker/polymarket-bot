@@ -51,7 +51,7 @@ def verify(session,eid,title,tokens,prices,roi):
         record['reported_base_fees']=rates
         # Scenario estimates only: API base_fee units are not established.
         scenarios={}
-        for rate in (0.01,0.05):
+        for rate in (0.01,0.05,0.10):
             fee=sum(round(q*rate*p*(1-p),5) for leg in fills for p,q in leg)
             total=sum(costs)+fee
             scenarios[str(rate)]=dict(fee_usdc=fee,net_roi=100*(20/total-1),total_cost=total)
@@ -73,4 +73,6 @@ def summary():
     with connect() as db:
         count=db.execute('SELECT count(*) FROM observations').fetchone()[0]
         recent=[json.loads(r[0]) for r in db.execute('SELECT payload FROM observations ORDER BY id DESC LIMIT 20')]
-    return dict(starting_balance=1000,cash=1000,realized_pnl=0,open_positions=0,trades=0,observations=count,recent=recent,execution_enabled=False)
+        grouped=db.execute("SELECT json_extract(payload,'$.event_id'),count(*),min(ts),max(ts),max(json_extract(payload,'$.gross_roi')) FROM observations GROUP BY 1 ORDER BY max(ts) DESC LIMIT 100").fetchall()
+    groups=[dict(event_id=r[0],count=r[1],first_seen=r[2],last_seen=r[3],best_gross=r[4]) for r in grouped]
+    return dict(groups=groups,starting_balance=1000,cash=1000,realized_pnl=0,open_positions=0,trades=0,observations=count,recent=recent,execution_enabled=False)
