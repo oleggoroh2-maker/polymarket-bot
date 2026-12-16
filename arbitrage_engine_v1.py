@@ -6,6 +6,7 @@ import requests
 from threading import Thread, Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
+import sqlite3
 
 LOCK = Lock()
 STATE = {"started_at":time.time(),"last_scan":None,"cycles":0,"markets":0,"checked":0,"stale":0,"missing":0,"errors":0,"opportunities":0,"recent":[],"last_error":None}
@@ -35,7 +36,7 @@ def levels(book):
                   if 0 < float(x["price"]) < 1 and float(x["size"]) > 0
                   and math.isfinite(float(x["size"])))
 
-def evaluate(a, b):
+def evaluate(a, b, min_roi=MIN_ROI):
     a, b = levels(a), levels(b)
     i = j = 0
     shares = cost = 0.
@@ -43,7 +44,7 @@ def evaluate(a, b):
         p, x = a[i]
         q, y = b[j]
         unit = p + q + 2 * RESERVE
-        if unit > 1 / (1 + MIN_ROI):
+        if unit > 1 / (1 + min_roi):
             break
         n = min(x, y)
         shares += n
@@ -57,23 +58,25 @@ def evaluate(a, b):
                 estimated_roi_pct=100*(shares-cost)/cost, fee_reserve_per_leg=RESERVE)
 
 def discover(session):
-    # Bounded rotating universe, refreshed by caller; not full market coverage.
-    r = session.get("https://gamma-api.polymarket.com/markets",
-                    params={"active":"true","closed":"false","limit":100,
-                            "order":"volume24hr","ascending":"false"}, timeout=10)
-    r.raise_for_status()
-    for m in r.json():
-        if not m.get("acceptingOrders") or not m.get("enableOrderBook"):
-            continue
-        try:
-            ids = m["clobTokenIds"]
-            ids = json.loads(ids) if isinstance(ids,str) else ids
-            outcomes = m["outcomes"]
-            outcomes = json.loads(outcomes) if isinstance(outcomes,str) else outcomes
-            if len(ids)==2 and len(set(ids))==2 and set(str(x).lower() for x in outcomes)=={"yes","no"}:
-                yield str(m["id"]), ids
-        except (KeyError, TypeError, ValueError):
-            continue
+    seen=set()
+    for offset in range(0,1500,100):
+        r=session.get("https://gamma-api.polymarket.com/markets",params={"active":"true","closed":"false","limit":100,"offset":offset,"order":"volume24hr","ascending":"false"},timeout=10)
+        r.raise_for_status()
+        page=r.json()
+        for m in page:
+            if not m.get("acceptingOrders") or not m.get("enableOrderBook"): continue
+            try:
+                ids=m["clobTokenIds"]
+                ids=json.loads(ids) if isinstance(ids,str) else ids
+                outcomes=m["outcomes"]
+                outcomes=json.loads(outcomes) if isinstance(outcomes,str) else outcomes
+                mid=str(m["id"])
+                if mid not in seen and len(ids)==2 and len(set(ids))==2 and set(str(x).lower() for x in outcomes)=={"yes","no"}:
+                    seen.add(mid)
+                    yield mid,ids
+                    if len(seen)>=500: return
+            except (KeyError,TypeError,ValueError): continue
+        if len(page)<100: return
 
 def scan(session, markets, counts):
     for start in range(0,len(markets),20):
@@ -91,12 +94,22 @@ def scan(session, markets, counts):
                 if any(not 0 <= now-t <= 5000 for t in ts) or abs(ts[0]-ts[1])>2000:
                     counts['stale']+=1; continue
                 counts['checked']+=1
+                aa,bb=levels(a),levels(b)
+                if aa and bb:
+                    roi=100*(1/(aa[0][0]+bb[0][0]+2*RESERVE)-1)
+                    old=counts['best_quote_roi_pct']
+                    counts['best_quote_roi_pct']=roi if old is None else max(old,roi)
                 result=evaluate(a,b)
             except (KeyError,TypeError,ValueError,OverflowError):
                 continue
             if result: yield dict(market_id=mid,**result)
 
 def main():
+    db=sqlite3.connect('/arb-data/history.sqlite3')
+    db.execute('CREATE TABLE IF NOT EXISTS signals (id INTEGER PRIMARY KEY, observed_at REAL, payload TEXT)')
+    db.execute('CREATE TABLE IF NOT EXISTS samples (observed_at REAL, payload TEXT)')
+    STATE['recent']=[json.loads(row[0]) for row in db.execute('SELECT payload FROM signals ORDER BY id DESC LIMIT 100')]
+    STATE['opportunities']=db.execute('SELECT count(*) FROM signals').fetchone()[0]
     Thread(target=serve,daemon=True).start()
     session=requests.Session()
     markets=[]
@@ -104,7 +117,7 @@ def main():
     seen={}
     while True:
         started=time.monotonic()
-        counts=dict(checked=0,stale=0,missing=0)
+        counts=dict(checked=0,stale=0,missing=0,best_quote_roi_pct=None)
         error=None
         try:
             if started>=refresh:
@@ -116,6 +129,9 @@ def main():
                     print(json.dumps(result),flush=True)
                     seen[mid]=started
                     with LOCK:
+                        record=dict(result,observed_at=time.time())
+                        db.execute('INSERT INTO signals(observed_at,payload) VALUES (?,?)',(record['observed_at'],json.dumps(record)))
+                        db.commit()
                         STATE['opportunities']+=1
                         STATE['recent']=( [dict(result,observed_at=time.time())]+STATE['recent'])[:100]
         except (requests.RequestException,ValueError,KeyError,TypeError) as exc:
@@ -126,6 +142,8 @@ def main():
             STATE['errors']+=int(error is not None)
             summary={k:v for k,v in STATE.items() if k!='recent'}
         if error or summary['cycles']%12==1:
+            db.execute('INSERT INTO samples VALUES (?,?)',(time.time(),json.dumps(summary)))
+            db.commit()
             print(json.dumps(summary),flush=True)
         time.sleep(max(0,5-(time.monotonic()-started)))
 
