@@ -81,21 +81,23 @@ def discover(session):
         if len(page)<100: return
 
 def fetch_batch(batch):
+    requested_at=time.monotonic()
     response=requests.post(BASE+'/books',json=[{'token_id':str(t)} for _,ids in batch for t in ids],timeout=8)
     response.raise_for_status()
-    return batch,{str(b['asset_id']):b for b in response.json()}
+    return batch,{str(b['asset_id']):b for b in response.json()},requested_at
 
-def scan(session, markets, counts):
+def scan(session, markets, counts, observer=None):
     batches=[markets[i:i+20] for i in range(0,len(markets),20)]
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures=[pool.submit(fetch_batch,batch) for batch in batches]
         from concurrent.futures import as_completed
         for future in as_completed(futures):
             try:
-                batch,books=future.result()
+                batch,books,requested_at=future.result()
             except (requests.RequestException,ValueError,KeyError,TypeError):
                 counts['batch_errors']+=1
                 continue
+            if observer: observer.seed(books,requested_at)
             yield from inspect_batch(batch,books,counts)
 
 def inspect_batch(batch,books,counts):
@@ -147,7 +149,7 @@ def main():
                 markets=list(discover(session))
                 observer.subscribe(markets)
                 refresh=started+300
-            for result in scan(session,markets,counts):
+            for result in scan(session,markets,counts,observer):
                 mid=result["market_id"]
                 if started-seen.get(mid,-1e9)>=60:
                     print(json.dumps(result),flush=True)
