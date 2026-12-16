@@ -2,6 +2,7 @@
 import json
 import requests
 import time
+from paper_tracker import verify, summary
 
 def inspect_events(session):
     all_events={}
@@ -61,6 +62,8 @@ def inspect_events(session):
         if time.monotonic()-requested<=2 and all(0<s<=now for s in stamps):
             snapshot_checked+=1
             snapshot_positive+=int(roi>0)
+            if roi>0:
+                verify(session,eid,all_events[eid].get('title',eid),tokens,prices,roi)
             snapshot_best=roi if snapshot_best is None else max(snapshot_best,roi)
         if not strict:
             stale+=1
@@ -88,4 +91,4 @@ def inspect_events(session):
             depth_checked+=1
             depth_positive+=int(depth_roi>0)
             best_depth=depth_roi if best_depth is None else max(best_depth,depth_roi)
-    return dict(snapshot_checked=snapshot_checked,snapshot_positive_unverified=snapshot_positive,snapshot_best_gross_unverified=snapshot_best,events_seen=len(all_events),attempted=len(selected),stale=stale,missing=missing,batch_errors=batch_errors,depth_checked=depth_checked,depth_positive_unverified=depth_positive,best_depth_gross_unverified=best_depth,candidate_events=len(groups),checked=checked,positive_unverified=positive,best_gross_unverified=best,observed_at=time.time())
+    return dict(paper=summary(),snapshot_checked=snapshot_checked,snapshot_positive_unverified=snapshot_positive,snapshot_best_gross_unverified=snapshot_best,events_seen=len(all_events),attempted=len(selected),stale=stale,missing=missing,batch_errors=batch_errors,depth_checked=depth_checked,depth_positive_unverified=depth_positive,best_depth_gross_unverified=best_depth,candidate_events=len(groups),checked=checked,positive_unverified=positive,best_gross_unverified=best,observed_at=time.time())
