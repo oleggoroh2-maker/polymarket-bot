@@ -22,7 +22,23 @@ class Observer:
 
     def status(self):
         with self.lock:
-            return dict(self.state,**dict(self.state_extra,paired_markets=sum(1 for t,(mid,o) in self.pairs.items() if t<o and t in self.quotes and o in self.quotes)))
+            now=time.monotonic()
+            fresh={t for t,(_,ts) in self.quotes.items() if now-ts<=5}
+            return dict(self.state,**dict(self.state_extra,paired_markets=sum(1 for t,(mid,o) in self.pairs.items() if t<o and t in self.quotes and o in self.quotes),fresh_tokens=len(fresh),fresh_pairs=sum(1 for t,(mid,o) in self.pairs.items() if t<o and t in fresh and o in fresh)))
+
+    def seed(self,books,requested_at):
+        # REST snapshots are diagnostic only; never overwrite newer WS observations.
+        with self.lock:
+            if not self.state['connected'] or requested_at<self.connected_at: return
+            for token,book in books.items():
+                if token not in self.pairs or token in self.quotes: continue
+                try:
+                    age=time.time()-float(book['timestamp'])/1000
+                    if not 0<=age<=5: continue
+                    asks=[float(x['price']) for x in book['asks'] if float(x['size'])>0 and 0<float(x['price'])<1]
+                    if asks: self.quotes[token]=(min(asks),time.monotonic()-age)
+                except (KeyError,ValueError,TypeError): continue
+            self.state_extra['quote_tokens']=len(self.quotes)
 
     def update_quotes(self,event):
         kind=event.get('event_type')
@@ -75,6 +91,7 @@ class Observer:
                 ws=websocket.create_connection("wss://ws-subscriptions-clob.polymarket.com/ws/market",timeout=2)
                 ws.send(json.dumps({"assets_ids":list(ids),"type":"market"}))
                 with self.lock:
+                    self.connected_at=time.monotonic()
                     self.state.update(connected=True,subscribed=len(ids))
                 ping=time.monotonic()
                 while True:
@@ -101,8 +118,9 @@ class Observer:
                             self.state["books"]+=int(kind=="book")
                             self.state["changes"]+=int(kind=="price_change")
                             self.update_quotes(event)
-            except Exception:
-                pass
+            except Exception as exc:
+                with self.lock:
+                    self.state['last_disconnect_error']=type(exc).__name__
             finally:
                 with self.lock:
                     self.quotes.clear()
