@@ -3,6 +3,26 @@ import json
 import time
 import math
 import requests
+from threading import Thread, Lock
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
+
+LOCK = Lock()
+STATE = {"started_at":time.time(),"last_scan":None,"cycles":0,"markets":0,"checked":0,"stale":0,"missing":0,"errors":0,"opportunities":0,"recent":[],"last_error":None}
+
+def serve():
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != '/status':
+                self.send_error(404); return
+            with LOCK:
+                data=json.dumps(STATE).encode()
+            self.send_response(200)
+            self.send_header('Content-Type','application/json')
+            self.send_header('Cache-Control','no-store')
+            self.end_headers(); self.wfile.write(data)
+        def log_message(self,*args): pass
+    ThreadingHTTPServer(('0.0.0.0',int(os.getenv('PORT','8080'))),Handler).serve_forever()
 
 BASE = "https://clob.polymarket.com"
 MIN_ROI = .02
@@ -55,42 +75,58 @@ def discover(session):
         except (KeyError, TypeError, ValueError):
             continue
 
-def scan(session, markets):
+def scan(session, markets, counts):
     for start in range(0,len(markets),20):
         batch=markets[start:start+20]
         response=session.post(BASE+"/books",json=[{"token_id":str(t)} for _,ids in batch for t in ids],timeout=8)
         response.raise_for_status()
         books={str(b["asset_id"]):b for b in response.json()}
         for mid,ids in batch:
-            if any(str(t) not in books for t in ids): continue
+            if any(str(t) not in books for t in ids):
+                counts['missing']+=1; continue
             a,b=(books[str(t)] for t in ids)
             try:
                 now=time.time()*1000
                 ts=[float(x["timestamp"]) for x in (a,b)]
-                if any(not 0 <= now-t <= 5000 for t in ts) or abs(ts[0]-ts[1])>2000: continue
+                if any(not 0 <= now-t <= 5000 for t in ts) or abs(ts[0]-ts[1])>2000:
+                    counts['stale']+=1; continue
+                counts['checked']+=1
                 result=evaluate(a,b)
             except (KeyError,TypeError,ValueError,OverflowError):
                 continue
             if result: yield dict(market_id=mid,**result)
 
 def main():
+    Thread(target=serve,daemon=True).start()
     session=requests.Session()
     markets=[]
     refresh=0
     seen={}
     while True:
         started=time.monotonic()
+        counts=dict(checked=0,stale=0,missing=0)
+        error=None
         try:
             if started>=refresh:
                 markets=list(discover(session))
                 refresh=started+300
-            for result in scan(session,markets):
+            for result in scan(session,markets,counts):
                 mid=result["market_id"]
                 if started-seen.get(mid,-1e9)>=60:
                     print(json.dumps(result),flush=True)
                     seen[mid]=started
+                    with LOCK:
+                        STATE['opportunities']+=1
+                        STATE['recent']=( [dict(result,observed_at=time.time())]+STATE['recent'])[:100]
         except (requests.RequestException,ValueError,KeyError,TypeError) as exc:
-            print(json.dumps({"error":type(exc).__name__}),flush=True)
+            error=type(exc).__name__
+        with LOCK:
+            STATE.update(counts,markets=len(markets),last_scan=time.time(),last_error=error)
+            STATE['cycles']+=1
+            STATE['errors']+=int(error is not None)
+            summary={k:v for k,v in STATE.items() if k!='recent'}
+        if error or summary['cycles']%12==1:
+            print(json.dumps(summary),flush=True)
         time.sleep(max(0,5-(time.monotonic()-started)))
 
 if __name__=="__main__":
