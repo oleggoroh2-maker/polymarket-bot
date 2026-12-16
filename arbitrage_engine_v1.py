@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 import sqlite3
 from ws_observer import Observer
+from multi_outcome import inspect_events
 from concurrent.futures import ThreadPoolExecutor
 
 LOCK = Lock()
@@ -126,6 +127,17 @@ def inspect_batch(batch,books,counts):
                 continue
             if result: yield dict(market_id=mid,**result)
 
+def multi_loop():
+    session=requests.Session()
+    while True:
+        try:
+            report=inspect_events(session)
+        except Exception as exc:
+            report={"error":type(exc).__name__,"observed_at":time.time()}
+        with LOCK:
+            STATE["multi_outcome"]=report
+        time.sleep(60)
+
 def main():
     db=sqlite3.connect('/arb-data/history.sqlite3')
     db.execute('CREATE TABLE IF NOT EXISTS signals (id INTEGER PRIMARY KEY, observed_at REAL, payload TEXT)')
@@ -135,6 +147,7 @@ def main():
     db.execute('CREATE INDEX IF NOT EXISTS samples_time ON samples(observed_at)')
     db.commit()
     Thread(target=serve,daemon=True).start()
+    Thread(target=multi_loop,daemon=True).start()
     observer=Observer()
     session=requests.Session()
     markets=[]
