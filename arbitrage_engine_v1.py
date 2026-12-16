@@ -7,6 +7,7 @@ from threading import Thread, Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 
 LOCK = Lock()
 STATE = {"started_at":time.time(),"last_scan":None,"cycles":0,"markets":0,"checked":0,"stale":0,"missing":0,"errors":0,"opportunities":0,"recent":[],"last_error":None}
@@ -78,12 +79,25 @@ def discover(session):
             except (KeyError,TypeError,ValueError): continue
         if len(page)<100: return
 
+def fetch_batch(batch):
+    response=requests.post(BASE+'/books',json=[{'token_id':str(t)} for _,ids in batch for t in ids],timeout=8)
+    response.raise_for_status()
+    return batch,{str(b['asset_id']):b for b in response.json()}
+
 def scan(session, markets, counts):
-    for start in range(0,len(markets),20):
-        batch=markets[start:start+20]
-        response=session.post(BASE+"/books",json=[{"token_id":str(t)} for _,ids in batch for t in ids],timeout=8)
-        response.raise_for_status()
-        books={str(b["asset_id"]):b for b in response.json()}
+    batches=[markets[i:i+20] for i in range(0,len(markets),20)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures=[pool.submit(fetch_batch,batch) for batch in batches]
+        from concurrent.futures import as_completed
+        for future in as_completed(futures):
+            try:
+                batch,books=future.result()
+            except (requests.RequestException,ValueError,KeyError,TypeError):
+                counts['batch_errors']+=1
+                continue
+            yield from inspect_batch(batch,books,counts)
+
+def inspect_batch(batch,books,counts):
         for mid,ids in batch:
             if any(str(t) not in books for t in ids):
                 counts['missing']+=1; continue
@@ -124,7 +138,7 @@ def main():
     seen={}
     while True:
         started=time.monotonic()
-        counts=dict(checked=0,stale=0,missing=0,best_quote_roi_pct=None,best_gross_roi_pct=None,gross_thresholds={str(t):0 for t in (0.5,1,2,3,5)})
+        counts=dict(batch_errors=0,checked=0,stale=0,missing=0,best_quote_roi_pct=None,best_gross_roi_pct=None,gross_thresholds={str(t):0 for t in (0.5,1,2,3,5)})
         error=None
         try:
             if started>=refresh:
@@ -149,9 +163,9 @@ def main():
             windows[str(hours)]={k:max(v for v in (old,counts[field]) if v is not None) if old is not None or counts[field] is not None else None for k,old,field in zip(('gross','reserved'),rows,('best_gross_roi_pct','best_quote_roi_pct'))}
         with LOCK:
             STATE['roi_windows']=windows
-            STATE.update(counts,markets=len(markets),last_scan=time.time(),last_error=error)
+            STATE.update(counts,markets=len(markets),last_scan=time.time(),last_error=error or ('BatchError' if counts['batch_errors'] else None),cycle_seconds=round(time.monotonic()-started,3))
             STATE['cycles']+=1
-            STATE['errors']+=int(error is not None)
+            STATE['errors']+=int(error is not None)+counts['batch_errors']
             summary={k:v for k,v in STATE.items() if k!='recent'}
         db.execute('INSERT INTO samples VALUES (?,?)',(time.time(),json.dumps(summary)))
         if summary['cycles']%120==1:
