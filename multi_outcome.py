@@ -37,6 +37,8 @@ def inspect_events(session):
         except (KeyError,ValueError,TypeError): continue
     global observer
     if observer is None: observer=MultiObserver()
+    with observer.lock:
+        observer.titles={eid:all_events[eid].get('title',eid) for eid,_ in groups}
     observer.subscribe(groups)
     best=None
     checked=positive=stale=missing=depth_checked=depth_positive=0
