@@ -136,7 +136,24 @@ class Observer:
 class MultiObserver(Observer):
     def __init__(self):
         self.groups={}
+        self.titles={}
+        self.pending=__import__('queue').Queue(maxsize=100)
+        self.last_verify={}
         super().__init__()
+        threading.Thread(target=self.verify_loop,daemon=True).start()
+
+    def verify_loop(self):
+        import requests
+        from paper_tracker import verify
+        session=requests.Session()
+        while True:
+            mid,title,ids,prices,roi,detected=self.pending.get()
+            try:
+                if time.monotonic()-detected<=2:
+                    verify(session,mid,title,ids,prices,roi,source='websocket')
+            except Exception as exc:
+                with self.lock: self.state['verification_error']=type(exc).__name__
+            finally: self.pending.task_done()
 
     def subscribe(self,groups):
         with self.lock:
@@ -163,6 +180,12 @@ class MultiObserver(Observer):
                 if mid not in self.active:
                     self.active[mid]=now
                     self.state_extra['gross_positive_events']+=1
+                    if now-self.last_verify.get(mid,-1e9)>=10:
+                        try:
+                            self.pending.put_nowait((mid,self.titles.get(mid,mid),list(ids),[q[0] for q in quotes],roi,now))
+                            self.last_verify[mid]=now
+                        except __import__('queue').Full:
+                            self.state['verification_queue_full']=self.state.get('verification_queue_full',0)+1
                 self.state_extra['longest_observed_seconds']=max(self.state_extra['longest_observed_seconds'],round(now-self.active[mid],3))
             else:
                 self.active.pop(mid,None)
