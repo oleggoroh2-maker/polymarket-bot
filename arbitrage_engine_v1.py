@@ -7,6 +7,7 @@ from threading import Thread, Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 import sqlite3
+from ws_observer import Observer
 from concurrent.futures import ThreadPoolExecutor
 
 LOCK = Lock()
@@ -132,6 +133,7 @@ def main():
     db.execute('CREATE INDEX IF NOT EXISTS samples_time ON samples(observed_at)')
     db.commit()
     Thread(target=serve,daemon=True).start()
+    observer=Observer()
     session=requests.Session()
     markets=[]
     refresh=0
@@ -143,6 +145,7 @@ def main():
         try:
             if started>=refresh:
                 markets=list(discover(session))
+                observer.subscribe(markets)
                 refresh=started+300
             for result in scan(session,markets,counts):
                 mid=result["market_id"]
@@ -162,6 +165,7 @@ def main():
             rows=db.execute("SELECT max(json_extract(payload,'$.best_gross_roi_pct')),max(json_extract(payload,'$.best_quote_roi_pct')) FROM samples WHERE observed_at>=?",(time.time()-hours*3600,)).fetchone()
             windows[str(hours)]={k:max(v for v in (old,counts[field]) if v is not None) if old is not None or counts[field] is not None else None for k,old,field in zip(('gross','reserved'),rows,('best_gross_roi_pct','best_quote_roi_pct'))}
         with LOCK:
+            STATE['websocket']=observer.status()
             STATE['roi_windows']=windows
             STATE.update(counts,markets=len(markets),last_scan=time.time(),last_error=error or ('BatchError' if counts['batch_errors'] else None),cycle_seconds=round(time.monotonic()-started,3))
             STATE['cycles']+=1
