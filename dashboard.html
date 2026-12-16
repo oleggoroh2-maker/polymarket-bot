@@ -92,7 +92,33 @@ async function loadArbitrage(){
  h+='<div class="tw"><table>';
  for(const [k,v] of Object.entries({Markets:r.markets,Checked:r.checked,Stale:r.stale,Missing:r.missing,Cycles:r.cycles,Errors:r.errors,Signals:r.opportunities,'Last scan':r.last_scan?new Date(r.last_scan*1000).toLocaleString():'—','Last error':r.last_error||'None'}))h+='<tr><th>'+esc(k)+'</th><td>'+esc(v)+'</td></tr>';
  h+='</table></div><h3>Recent signals</h3><div class="tw"><table><tr><th>Market</th><th>Time</th><th>Cost</th><th>Estimated ROI</th><th>Estimated profit</th></tr>';
- for(const x of r.recent||[])h+='<tr><td>'+esc(x.market_id)+'</td><td>'+esc(new Date(x.observed_at*1000).toLocaleString())+'</td><td>$+fmt(x.estimated_cost)+'</td><td>'+fmt(x.estimated_roi_pct)+'%</td><td>$+fmt(x.estimated_profit)+'</td></tr>';
+ for(const x of r.recent||[])h+='<tr><td>'+esc(x.market_id)+'</td><td>'+esc(new Date(x.observed_at*1000).toLocaleString())+'</td><td>x.estimated_cost)+'</td><td>'+fmt(x.estimated_roi_pct)+'%</td><td>$+fmt(x.estimated_profit)+'</td></tr>';
+ app.innerHTML=h+'</table></div>';document.getElementById('upd').textContent='Updated '+new Date().toLocaleTimeString();
+ }catch(e){if(current==='arbitrage')document.getElementById('app').textContent='Arbitrage unavailable: '+e.message}
+}
+const navGroups={strategies:['v2','v3','v4','v1'],analytics:['arbitrage','paperquality','auditv2','exitaudit','stability','v4review'],filters:['marketregime','categoryfilter','contextv2'],history:['oosreview','oosreview2','oosreview3','oossummary']};
+function showGroup(group){
+ if(!navGroups[group])return;
+ document.querySelectorAll('.nav-groups button').forEach(b=>{const selected=b.dataset.group===group;b.classList.toggle('on',selected);b.setAttribute('aria-pressed',String(selected))});
+ document.querySelectorAll('.tabs button').forEach(b=>{b.hidden=!navGroups[group].includes(b.id)});
+ const selected=document.querySelector('.tabs button.on');
+ if(!selected||selected.hidden){const first=document.getElementById(navGroups[group][0]);if(first)first.click()}
+}
+showGroup('strategies');
+</script></body></html>+fmt(x.estimated_cost)+'</td><td>'+fmt(x.estimated_roi_pct)+'%</td><td>x.estimated_profit)+'</td></tr>';
+ app.innerHTML=h+'</table></div>';document.getElementById('upd').textContent='Updated '+new Date().toLocaleTimeString();
+ }catch(e){if(current==='arbitrage')document.getElementById('app').textContent='Arbitrage unavailable: '+e.message}
+}
+const navGroups={strategies:['v2','v3','v4','v1'],analytics:['arbitrage','paperquality','auditv2','exitaudit','stability','v4review'],filters:['marketregime','categoryfilter','contextv2'],history:['oosreview','oosreview2','oosreview3','oossummary']};
+function showGroup(group){
+ if(!navGroups[group])return;
+ document.querySelectorAll('.nav-groups button').forEach(b=>{const selected=b.dataset.group===group;b.classList.toggle('on',selected);b.setAttribute('aria-pressed',String(selected))});
+ document.querySelectorAll('.tabs button').forEach(b=>{b.hidden=!navGroups[group].includes(b.id)});
+ const selected=document.querySelector('.tabs button.on');
+ if(!selected||selected.hidden){const first=document.getElementById(navGroups[group][0]);if(first)first.click()}
+}
+showGroup('strategies');
+</script></body></html>+fmt(x.estimated_profit)+'</td></tr>';
  app.innerHTML=h+'</table></div>';document.getElementById('upd').textContent='Updated '+new Date().toLocaleTimeString();
  }catch(e){if(current==='arbitrage')document.getElementById('app').textContent='Arbitrage unavailable: '+e.message}
 }
