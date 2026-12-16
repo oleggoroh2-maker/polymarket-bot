@@ -3,6 +3,9 @@ import json
 import requests
 import time
 from paper_tracker import verify, summary
+from ws_observer import MultiObserver
+
+observer=None
 
 def inspect_events(session):
     all_events={}
@@ -32,6 +35,9 @@ def inspect_events(session):
             else:
                 if len(set(tokens))==len(markets): groups.append((str(event["id"]),tokens))
         except (KeyError,ValueError,TypeError): continue
+    global observer
+    if observer is None: observer=MultiObserver()
+    observer.subscribe(groups)
     best=None
     checked=positive=stale=missing=depth_checked=depth_positive=0
     best_depth=None
@@ -91,4 +97,4 @@ def inspect_events(session):
             depth_checked+=1
             depth_positive+=int(depth_roi>0)
             best_depth=depth_roi if best_depth is None else max(best_depth,depth_roi)
-    return dict(paper=summary(),snapshot_checked=snapshot_checked,snapshot_positive_unverified=snapshot_positive,snapshot_best_gross_unverified=snapshot_best,events_seen=len(all_events),attempted=len(selected),stale=stale,missing=missing,batch_errors=batch_errors,depth_checked=depth_checked,depth_positive_unverified=depth_positive,best_depth_gross_unverified=best_depth,candidate_events=len(groups),checked=checked,positive_unverified=positive,best_gross_unverified=best,observed_at=time.time())
+    return dict(websocket=observer.status(),paper=summary(),snapshot_checked=snapshot_checked,snapshot_positive_unverified=snapshot_positive,snapshot_best_gross_unverified=snapshot_best,events_seen=len(all_events),attempted=len(selected),stale=stale,missing=missing,batch_errors=batch_errors,depth_checked=depth_checked,depth_positive_unverified=depth_positive,best_depth_gross_unverified=best_depth,candidate_events=len(groups),checked=checked,positive_unverified=positive,best_gross_unverified=best,observed_at=time.time())
