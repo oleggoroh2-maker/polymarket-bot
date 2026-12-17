@@ -40,6 +40,13 @@ def inspect_events(session):
     with observer.lock:
         observer.titles={eid:all_events[eid].get('title',eid) for eid,_ in groups}
     observer.subscribe(groups)
+    zero_fee_groups={eid for eid,_ in groups if all(m.get('feesEnabled') is False for m in all_events[eid]['markets'])}
+    strategy_stats={name:dict(checked=0,positive=0,best_roi=None) for name in ('taker_gross','zero_fee','maker_bid_indicative')}
+    def observe(name,roi):
+        s=strategy_stats[name]
+        s['checked']+=1
+        s['positive']+=int(roi>=2)
+        s['best_roi']=roi if s['best_roi'] is None else max(s['best_roi'],roi)
     best=None
     checked=positive=stale=missing=depth_checked=depth_positive=0
     best_depth=None
@@ -48,7 +55,9 @@ def inspect_events(session):
     snapshot_positive=0
     batch_errors=0
     start=int(time.time()//60)*20%max(1,len(groups))
-    selected=(groups[start:]+groups[:start])[:20]
+    rotated=groups[start:]+groups[:start]
+    priority=[g for g in rotated if g[0] in zero_fee_groups][:5]
+    selected=(priority+[g for g in rotated if g not in priority])[:20]
     for eid,tokens in selected:
         try:
             requested=time.monotonic()
@@ -96,7 +105,14 @@ def inspect_events(session):
             costs.append(cost)
         if len(costs)==len(tokens) and sum(costs)>0:
             depth_roi=100*(20/sum(costs)-1)
+            observe('taker_gross',depth_roi)
+            if eid in zero_fee_groups: observe('zero_fee',depth_roi)
+            # Bid-side basket is an indicative maker quote, never an assumed fill.
+            try:
+                bids=[max(float(a['price']) for a in books[t]['bids'] if 0<float(a['price'])<1 and float(a['size'])>0) for t in tokens]
+                observe('maker_bid_indicative',100*(1/sum(bids)-1))
+            except (KeyError,ValueError,TypeError,ZeroDivisionError): pass
             depth_checked+=1
             depth_positive+=int(depth_roi>0)
             best_depth=depth_roi if best_depth is None else max(best_depth,depth_roi)
-    return dict(websocket=observer.status(),paper=summary(),snapshot_checked=snapshot_checked,snapshot_positive_unverified=snapshot_positive,snapshot_best_gross_unverified=snapshot_best,events_seen=len(all_events),attempted=len(selected),stale=stale,missing=missing,batch_errors=batch_errors,depth_checked=depth_checked,depth_positive_unverified=depth_positive,best_depth_gross_unverified=best_depth,candidate_events=len(groups),checked=checked,positive_unverified=positive,best_gross_unverified=best,observed_at=time.time())
+    return dict(strategy_stats=strategy_stats,zero_fee_candidates=len(zero_fee_groups),maker_execution_enabled=False,websocket=observer.status(),paper=summary(),snapshot_checked=snapshot_checked,snapshot_positive_unverified=snapshot_positive,snapshot_best_gross_unverified=snapshot_best,events_seen=len(all_events),attempted=len(selected),stale=stale,missing=missing,batch_errors=batch_errors,depth_checked=depth_checked,depth_positive_unverified=depth_positive,best_depth_gross_unverified=best_depth,candidate_events=len(groups),checked=checked,positive_unverified=positive,best_gross_unverified=best,observed_at=time.time())
