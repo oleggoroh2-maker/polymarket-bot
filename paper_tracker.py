@@ -69,10 +69,11 @@ def payout_structure(event,tokens):
         raise ValueError('PAYOUT_SET_INCOMPLETE')
     return True
 
-def market_rates(session,eid,tokens):
+def market_rates(session,eid,tokens,record):
     response=session.get('https://gamma-api.polymarket.com/events/'+str(eid),timeout=5)
     response.raise_for_status()
     event=response.json()
+    record['fee_diagnostics']=[dict(market_id=m.get('id'),feesEnabled=m.get('feesEnabled'),feeSchedule=m.get('feeSchedule'),feeType=m.get('feeType')) for m in event['markets']]
     payout_structure(event,tokens)
     mapping={}
     for m in event['markets']:
@@ -102,7 +103,7 @@ def verify(session,eid,title,tokens,prices,roi,source='rest'):
         _recent[key]=now
         for k,v in list(_recent.items()):
             if now-v>600: del _recent[k]
-    record=dict(source=source,event_id=eid,title=title,tokens=tokens,prices=prices,gross_roi=roi,observed_at=time.time(),status='REJECTED')
+    record=dict(engine_version='v3.1',source=source,event_id=eid,title=title,tokens=tokens,prices=prices,gross_roi=roi,observed_at=time.time(),status='REJECTED')
     try:
         time.sleep(.5)
         start=time.monotonic()
@@ -149,7 +150,7 @@ def verify(session,eid,title,tokens,prices,roi,source='rest'):
             total=sum(costs)+fee
             scenarios[str(rate)]=dict(fee_usdc=fee,net_roi=100*(20/total-1),total_cost=total)
         record['fee_scenarios_unverified']=scenarios
-        actual=market_rates(session,eid,tokens)
+        actual=market_rates(session,eid,tokens,record)
         record['payout_structure_checked']=True
         record['market_fee_rates']=actual
         record['fee_source']='gamma_feeSchedule'
@@ -209,8 +210,10 @@ def summary():
         count=db.execute('SELECT count(*) FROM observations').fetchone()[0]
         recent=[json.loads(r[0]) for r in db.execute('SELECT payload FROM observations ORDER BY id DESC LIMIT 20')]
         reasons=dict(db.execute("SELECT coalesce(json_extract(payload,'$.reason'),'UNKNOWN'),count(*) FROM observations GROUP BY 1"))
+        current_reasons=dict(db.execute("SELECT coalesce(json_extract(payload,'$.reason'),'UNKNOWN'),count(*) FROM observations WHERE json_extract(payload,'$.engine_version')='v3.1' GROUP BY 1"))
+        versions=dict(db.execute("SELECT coalesce(json_extract(payload,'$.engine_version'),'legacy'),count(*) FROM observations GROUP BY 1"))
         sources=dict(db.execute("SELECT coalesce(json_extract(payload,'$.source'),'legacy'),count(*) FROM observations GROUP BY 1"))
         titles=dict(db.execute("SELECT json_extract(payload,'$.event_id'),max(json_extract(payload,'$.title')) FROM observations GROUP BY 1"))
         grouped=db.execute("SELECT json_extract(payload,'$.event_id'),count(*),min(ts),max(ts),max(json_extract(payload,'$.gross_roi')) FROM observations GROUP BY 1 ORDER BY max(ts) DESC LIMIT 100").fetchall()
     groups=[dict(event_id=r[0],title=titles.get(r[0]),count=r[1],first_seen=r[2],last_seen=r[3],best_gross=r[4]) for r in grouped]
-    return dict(rejection_counts=reasons,source_counts=sources,duplicates_suppressed=_suppressed,groups=groups,**capital,positions=positions,observations=count,recent=recent,execution_enabled=False)
+    return dict(engine_version='v3.1',current_rejection_counts=current_reasons,version_counts=versions,rejection_counts=reasons,source_counts=sources,duplicates_suppressed=_suppressed,groups=groups,**capital,positions=positions,observations=count,recent=recent,execution_enabled=False)
