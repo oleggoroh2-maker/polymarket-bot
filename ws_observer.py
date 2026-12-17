@@ -87,6 +87,7 @@ class Observer:
                 time.sleep(1)
                 continue
             ws=None
+            reason='remote_close'
             try:
                 ws=websocket.create_connection("wss://ws-subscriptions-clob.polymarket.com/ws/market",timeout=2)
                 ws.send(json.dumps({"assets_ids":list(ids),"type":"market"}))
@@ -96,7 +97,9 @@ class Observer:
                 ping=time.monotonic()
                 while True:
                     with self.lock:
-                        if ids!=self.ids: break
+                        if ids!=self.ids:
+                            reason='subscription_change'
+                            break
                     if time.monotonic()-ping>=10:
                         ws.send("PING")
                         ping=time.monotonic()
@@ -120,7 +123,8 @@ class Observer:
                             self.update_quotes(event)
             except Exception as exc:
                 with self.lock:
-                    self.state['last_disconnect_error']=type(exc).__name__
+                    reason=type(exc).__name__
+                    self.state['last_disconnect_error']=reason
             finally:
                 with self.lock:
                     self.quotes.clear()
@@ -128,10 +132,12 @@ class Observer:
                     self.state_extra.update(quote_tokens=0,paired_markets=0)
                     self.state.update(connected=False,subscribed=0)
                     self.state["reconnects"]+=1
+                    reasons=self.state.setdefault('disconnect_reasons',{})
+                    reasons[reason]=reasons.get(reason,0)+1
                 if ws:
                     try: ws.close()
                     except Exception: pass
-            time.sleep(3)
+            time.sleep(3 if reason=='subscription_change' else min(30,3+reasons.get(reason,0)))
 
 class MultiObserver(Observer):
     def __init__(self):
@@ -214,13 +220,14 @@ class MultiObserver(Observer):
             except (KeyError,ValueError,TypeError): return
         else:
             changes=event.get('price_changes',[])
-        self.evaluate_groups(now)
         for change in changes:
             try:
                 t=str(change['asset_id'])
                 if t not in self.pairs: continue
                 p=float(change['best_ask'])
                 if valid and 0<p<1:
+                    previous=self.quotes.get(t)
+                    if previous and previous[1]>now-age: continue
                     self.quotes[t]=(p,now-age)
                 else:
                     self.quotes.pop(t,None)
