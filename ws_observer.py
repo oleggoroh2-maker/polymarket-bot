@@ -127,6 +127,7 @@ class Observer:
                     self.state['last_disconnect_error']=reason
             finally:
                 with self.lock:
+                    if hasattr(self,'maker'): self.maker.reset()
                     self.quotes.clear()
                     self.active.clear()
                     self.state_extra.update(quote_tokens=0,paired_markets=0)
@@ -139,8 +140,79 @@ class Observer:
                     except Exception: pass
             time.sleep(3 if reason=='subscription_change' else min(30,3+reasons.get(reason,0)))
 
+class MakerPaper:
+    """Conservative in-memory queue experiment. Never submits orders."""
+    def __init__(self):
+        self.books={}
+        self.orders={}
+        self.stats=dict(started=0,completed=0,expired=0,partial=0,invalidated=0)
+        self.exposure=0.
+        self.committed=0.
+        self.hypothetical_edge=0.
+    def reset(self):
+        self.stats['invalidated']+=len(self.orders)
+        for order in self.orders.values():
+            self.exposure+=sum(l['filled']*l['price'] for l in order['legs'].values())
+        self.orders.clear()
+        self.books.clear()
+    def tick(self,event,groups,now):
+        for mid,o in list(self.orders.items()):
+            if now-o['start']>=30:
+                cost=sum(l['filled']*l['price'] for l in o['legs'].values())
+                self.exposure+=cost
+                self.stats['expired']+=1
+                self.stats['partial']+=int(cost>0)
+                del self.orders[mid]
+        kind=event.get('event_type')
+        try:
+            age=time.time()-float(event['timestamp'])/1000
+            if not 0<=age<=5: return
+            t=str(event.get('asset_id',''))
+            if kind=='book':
+                bids=[(float(x['price']),float(x['size'])) for x in event['bids'] if 0<float(x['price'])<1 and 0<float(x['size'])<1e12]
+                if not bids: self.books.pop(t,None); return
+                p=max(x[0] for x in bids)
+                self.books[t]=(p,sum(s for b,s in bids if b==p),now-age)
+            elif kind=='price_change':
+                for change in event.get('price_changes',[]):
+                    self.books.pop(str(change.get('asset_id')),None)
+                return
+            elif kind=='last_trade_price' and event.get('side')=='SELL':
+                p=float(event['price']); size=float(event['size'])
+                if not 0<size<1e12: return
+                # Allocate each observed trade at most once across baskets.
+                for mid,o in list(self.orders.items()):
+                    l=o['legs'].get(t)
+                    if not l or p!=l['price'] or now-age<=o['start']: continue
+                    ahead=min(size,l['ahead']); l['ahead']-=ahead; size-=ahead
+                    fill=min(size,20-l['filled']); l['filled']+=fill; size-=fill
+                    if all(x['filled']>=20 for x in o['legs'].values()):
+                        self.stats['completed']+=1
+                        self.committed+=o['cost']
+                        self.hypothetical_edge+=20-o['cost']
+                        del self.orders[mid]
+                    if size<=0: break
+                return
+            else: return
+        except (KeyError,ValueError,TypeError): return
+        if len(self.orders)>=10: return
+        for mid,ids in groups.items():
+            if t not in ids or mid in self.orders: continue
+            if any(set(ids).intersection(o['legs']) for o in self.orders.values()): continue
+            quotes=[self.books.get(x) for x in ids]
+            if not all(q and 0<=now-q[2]<=5 for q in quotes): continue
+            cost=20*sum(q[0] for q in quotes)
+            reserved=sum(o['cost'] for o in self.orders.values())
+            if not 0<cost<=50 or 100*(20/cost-1)<2 or reserved+cost+self.exposure+self.committed>1000: continue
+            self.orders[mid]=dict(start=now,cost=cost,legs={x:dict(price=q[0],ahead=q[1],filled=0.) for x,q in zip(ids,quotes)})
+            self.stats['started']+=1
+            if len(self.orders)>=10: break
+    def status(self):
+        return dict(self.stats,active=len(self.orders),reserved=sum(o['cost'] for o in self.orders.values()),unresolved_partial_cost=self.exposure,completed_cost=self.committed,hypothetical_edge=self.hypothetical_edge,execution_enabled=False,persistent=False)
+
 class MultiObserver(Observer):
     def __init__(self):
+        self.maker=MakerPaper()
         self.groups={}
         self.titles={}
         self.pending=__import__('queue').Queue(maxsize=100)
@@ -166,6 +238,7 @@ class MultiObserver(Observer):
             new={str(mid):tuple(map(str,ids)) for mid,ids in groups}
             if new!=self.groups:
                 self.active.clear()
+                self.maker.reset()
             self.groups=new
             self.pairs={t:True for ids in new.values() for t in ids}
             self.ids=tuple(sorted(self.pairs))
@@ -200,10 +273,11 @@ class MultiObserver(Observer):
     def status(self):
         with self.lock:
             fresh,positive=self.evaluate_groups(time.monotonic())
-            return dict(self.state,**self.state_extra,fresh_groups=fresh,positive_groups=positive,groups=len(self.groups))
+            return dict(self.state,**self.state_extra,fresh_groups=fresh,positive_groups=positive,groups=len(self.groups),maker_paper=self.maker.status())
 
     def update_quotes(self,event):
         kind=event.get('event_type')
+        self.maker.tick(event,self.groups,time.monotonic())
         if kind not in ('book','price_change'): return
         now=time.monotonic()
         # Reject old or missing exchange timestamps; invalidate affected quotes.
