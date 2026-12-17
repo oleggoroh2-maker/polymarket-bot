@@ -2,6 +2,11 @@ import sqlite3
 import json
 import time
 import math
+import threading
+
+_gate=threading.Lock()
+_recent={}
+_suppressed=0
 
 DB='/arb-data/paper.sqlite3'
 def connect():
@@ -31,6 +36,16 @@ def market_rates(session,eid,tokens):
     return [mapping[t] for t in tokens]
 
 def verify(session,eid,title,tokens,prices,roi,source='rest'):
+    global _suppressed
+    key=(str(eid),tuple(sorted(map(str,tokens))))
+    with _gate:
+        now=time.monotonic()
+        if now-_recent.get(key,-1e9)<60:
+            _suppressed+=1
+            return dict(status='SKIPPED',reason='DUPLICATE_WINDOW')
+        _recent[key]=now
+        for k,v in list(_recent.items()):
+            if now-v>600: del _recent[k]
     record=dict(source=source,event_id=eid,title=title,tokens=tokens,prices=prices,gross_roi=roi,observed_at=time.time(),status='REJECTED')
     try:
         time.sleep(.5)
@@ -38,6 +53,7 @@ def verify(session,eid,title,tokens,prices,roi,source='rest'):
         response=session.post('https://clob.polymarket.com/books',json=[{'token_id':t} for t in tokens],timeout=8)
         response.raise_for_status()
         books={str(b['asset_id']):b for b in response.json()}
+        record['snapshot_latency_ms']=round((time.monotonic()-start)*1000)
         if time.monotonic()-start>2: raise ValueError('SLOW_SNAPSHOT')
         costs=[]
         fills=[]
@@ -101,6 +117,9 @@ def summary():
     with connect() as db:
         count=db.execute('SELECT count(*) FROM observations').fetchone()[0]
         recent=[json.loads(r[0]) for r in db.execute('SELECT payload FROM observations ORDER BY id DESC LIMIT 20')]
+        reasons=dict(db.execute("SELECT coalesce(json_extract(payload,'$.reason'),'UNKNOWN'),count(*) FROM observations GROUP BY 1"))
+        sources=dict(db.execute("SELECT coalesce(json_extract(payload,'$.source'),'legacy'),count(*) FROM observations GROUP BY 1"))
+        titles=dict(db.execute("SELECT json_extract(payload,'$.event_id'),max(json_extract(payload,'$.title')) FROM observations GROUP BY 1"))
         grouped=db.execute("SELECT json_extract(payload,'$.event_id'),count(*),min(ts),max(ts),max(json_extract(payload,'$.gross_roi')) FROM observations GROUP BY 1 ORDER BY max(ts) DESC LIMIT 100").fetchall()
-    groups=[dict(event_id=r[0],count=r[1],first_seen=r[2],last_seen=r[3],best_gross=r[4]) for r in grouped]
-    return dict(groups=groups,starting_balance=1000,cash=1000,realized_pnl=0,open_positions=0,trades=0,observations=count,recent=recent,execution_enabled=False)
+    groups=[dict(event_id=r[0],title=titles.get(r[0]),count=r[1],first_seen=r[2],last_seen=r[3],best_gross=r[4]) for r in grouped]
+    return dict(rejection_counts=reasons,source_counts=sources,duplicates_suppressed=_suppressed,groups=groups,starting_balance=1000,cash=1000,realized_pnl=0,open_positions=0,trades=0,observations=count,recent=recent,execution_enabled=False)
