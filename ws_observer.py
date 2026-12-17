@@ -149,12 +149,34 @@ class MakerPaper:
         self.exposure=0.
         self.committed=0.
         self.hypothetical_edge=0.
+        self.diagnostics={}
+        self.db_path='/arb-data/maker.sqlite3'
+        self.restore()
+    def count(self,key):
+        self.diagnostics[key]=self.diagnostics.get(key,0)+1
+    def persist(self):
+        import sqlite3
+        with sqlite3.connect(self.db_path,timeout=5) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS maker_state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)')
+            db.execute('INSERT OR REPLACE INTO maker_state VALUES (1,?)',(json.dumps(dict(stats=self.stats,orders=self.orders,exposure=self.exposure,committed=self.committed,hypothetical_edge=self.hypothetical_edge)),))
+    def restore(self):
+        import sqlite3
+        with sqlite3.connect(self.db_path,timeout=5) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS maker_state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)')
+            row=db.execute('SELECT payload FROM maker_state WHERE id=1').fetchone()
+        if row:
+            s=json.loads(row[0])
+            self.stats.update(s['stats'])
+            self.orders=s['orders']
+            self.exposure=s['exposure']; self.committed=s['committed']; self.hypothetical_edge=s['hypothetical_edge']
+            self.reset()
     def reset(self):
         self.stats['invalidated']+=len(self.orders)
         for order in self.orders.values():
             self.exposure+=sum(l['filled']*l['price'] for l in order['legs'].values())
         self.orders.clear()
         self.books.clear()
+        self.persist()
     def tick(self,event,groups,now):
         for mid,o in list(self.orders.items()):
             if now-o['start']>=30:
@@ -163,6 +185,7 @@ class MakerPaper:
                 self.stats['expired']+=1
                 self.stats['partial']+=int(cost>0)
                 del self.orders[mid]
+                self.persist()
         kind=event.get('event_type')
         try:
             age=time.time()-float(event['timestamp'])/1000
@@ -191,6 +214,7 @@ class MakerPaper:
                         self.committed+=o['cost']
                         self.hypothetical_edge+=20-o['cost']
                         del self.orders[mid]
+                    self.persist()
                     if size<=0: break
                 return
             else: return
@@ -200,15 +224,20 @@ class MakerPaper:
             if t not in ids or mid in self.orders: continue
             if any(set(ids).intersection(o['legs']) for o in self.orders.values()): continue
             quotes=[self.books.get(x) for x in ids]
-            if not all(q and 0<=now-q[2]<=5 for q in quotes): continue
+            if not all(q and 0<=now-q[2]<=5 for q in quotes):
+                self.count('MISSING_OR_STALE_BOOK'); continue
             cost=20*sum(q[0] for q in quotes)
             reserved=sum(o['cost'] for o in self.orders.values())
-            if not 0<cost<=50 or 100*(20/cost-1)<2 or reserved+cost+self.exposure+self.committed>1000: continue
+            if not 0<cost<=50 or 100*(20/cost-1)<2:
+                self.count('ROI_OR_STAKE'); continue
+            if reserved+cost+self.exposure+self.committed>1000:
+                self.count('CAPITAL_LIMIT'); continue
             self.orders[mid]=dict(start=now,cost=cost,legs={x:dict(price=q[0],ahead=q[1],filled=0.) for x,q in zip(ids,quotes)})
             self.stats['started']+=1
+            self.persist()
             if len(self.orders)>=10: break
     def status(self):
-        return dict(self.stats,active=len(self.orders),reserved=sum(o['cost'] for o in self.orders.values()),unresolved_partial_cost=self.exposure,completed_cost=self.committed,hypothetical_edge=self.hypothetical_edge,execution_enabled=False,persistent=False)
+        return dict(self.stats,active=len(self.orders),reserved=sum(o['cost'] for o in self.orders.values()),unresolved_partial_cost=self.exposure,completed_cost=self.committed,hypothetical_edge=self.hypothetical_edge,execution_enabled=False,persistent=True,diagnostics=dict(self.diagnostics))
 
 class MultiObserver(Observer):
     def __init__(self):
