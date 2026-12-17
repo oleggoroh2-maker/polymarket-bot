@@ -141,8 +141,8 @@ class Observer:
             time.sleep(3 if reason=='subscription_change' else min(30,3+reasons.get(reason,0)))
 
 class MakerPaper:
-    """Conservative in-memory queue experiment. Never submits orders."""
-    def __init__(self):
+    """Conservative queue experiment. Never submits orders."""
+    def __init__(self,db_path='/arb-data/maker.sqlite3'):
         self.books={}
         self.levels={}
         self.book_stamps={}
@@ -154,7 +154,7 @@ class MakerPaper:
         self.committed=0.
         self.hypothetical_edge=0.
         self.diagnostics={}
-        self.db_path='/arb-data/maker.sqlite3'
+        self.db_path=db_path
         self.restore()
     def count(self,key):
         self.diagnostics[key]=self.diagnostics.get(key,0)+1
@@ -205,7 +205,12 @@ class MakerPaper:
             t=str(event.get('asset_id',''))
             if kind=='book':
                 bids=[(float(x['price']),float(x['size'])) for x in event['bids'] if 0<float(x['price'])<1 and 0<float(x['size'])<1e12]
-                if not bids: self.books.pop(t,None); return
+                if now-age<self.book_stamps.get(t,0): return
+                if not bids:
+                    self.books.pop(t,None)
+                    self.levels.pop(t,None)
+                    self.book_stamps.pop(t,None)
+                    return
                 p=max(x[0] for x in bids)
                 self.books[t]=(p,sum(s for b,s in bids if b==p),now-age)
                 self.levels[t]=dict(bids)
