@@ -162,7 +162,20 @@ def maintain_history(db):
     return result
 
 def main():
+    # One-time emergency reset of disposable scan history only.
+    # Preserve signals in the same database; reuse freed pages even if VACUUM cannot run.
     db=sqlite3.connect('/arb-data/history.sqlite3')
+    db.execute('CREATE TABLE IF NOT EXISTS samples (observed_at REAL, payload TEXT)')
+    db.execute('CREATE TABLE IF NOT EXISTS maintenance_flags (name TEXT PRIMARY KEY)')
+    if not db.execute("SELECT 1 FROM maintenance_flags WHERE name='emergency_samples_20261217'").fetchone():
+        try:
+            db.execute('DELETE FROM samples')
+            db.execute("INSERT INTO maintenance_flags VALUES ('emergency_samples_20261217')")
+            db.commit()
+            print('Emergency scan history cleared; signals and PAPER databases preserved',flush=True)
+        except sqlite3.Error as exc:
+            db.rollback()
+            print('Emergency cleanup failed:',str(exc),flush=True)
     db.execute('CREATE TABLE IF NOT EXISTS signals (id INTEGER PRIMARY KEY, observed_at REAL, payload TEXT)')
     db.execute('CREATE TABLE IF NOT EXISTS samples (observed_at REAL, payload TEXT)')
     STATE['recent']=[json.loads(row[0]) for row in db.execute('SELECT payload FROM signals ORDER BY id DESC LIMIT 100')]
