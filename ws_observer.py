@@ -144,6 +144,8 @@ class MakerPaper:
     """Conservative in-memory queue experiment. Never submits orders."""
     def __init__(self):
         self.books={}
+        self.levels={}
+        self.book_stamps={}
         self.orders={}
         self.stats=dict(started=0,completed=0,expired=0,partial=0,invalidated=0)
         self.exposure=0.
@@ -176,6 +178,8 @@ class MakerPaper:
             self.exposure+=sum(l['filled']*l['price'] for l in order['legs'].values())
         self.orders.clear()
         self.books.clear()
+        self.levels.clear()
+        self.book_stamps.clear()
         self.persist()
     def tick(self,event,groups,now):
         for mid,o in list(self.orders.items()):
@@ -196,10 +200,34 @@ class MakerPaper:
                 if not bids: self.books.pop(t,None); return
                 p=max(x[0] for x in bids)
                 self.books[t]=(p,sum(s for b,s in bids if b==p),now-age)
+                self.levels[t]=dict(bids)
+                self.book_stamps[t]=now-age
             elif kind=='price_change':
+                affected=set()
                 for change in event.get('price_changes',[]):
-                    self.books.pop(str(change.get('asset_id')),None)
-                return
+                    token=str(change.get('asset_id'))
+                    if token not in self.levels: continue
+                    if now-age<self.book_stamps.get(token,0): continue
+                    try:
+                        p=float(change['price']); size=float(change['size'])
+                        if not 0<p<1 or not 0<=size<1e12: raise ValueError()
+                        if change['side']=='BUY':
+                            if size: self.levels[token][p]=size
+                            else: self.levels[token].pop(p,None)
+                        elif change['side']!='SELL': raise ValueError()
+                        levels=self.levels[token]
+                        best=max(levels,default=0)
+                        if best!=float(change['best_bid']): raise ValueError()
+                        self.book_stamps[token]=now-age
+                        if best: self.books[token]=(best,levels[best],now-age)
+                        else: self.books.pop(token,None)
+                        affected.add(token)
+                    except (KeyError,ValueError,TypeError):
+                        self.books.pop(token,None)
+                        self.levels.pop(token,None)
+                        self.count('BOOK_DESYNC')
+                if not affected: return
+                t=next(iter(affected))
             elif kind=='last_trade_price' and event.get('side')=='SELL':
                 p=float(event['price']); size=float(event['size'])
                 if not 0<size<1e12: return
@@ -221,7 +249,7 @@ class MakerPaper:
         except (KeyError,ValueError,TypeError): return
         if len(self.orders)>=10: return
         for mid,ids in groups.items():
-            if t not in ids or mid in self.orders: continue
+            if (not set(ids).intersection(affected) if kind=='price_change' else t not in ids) or mid in self.orders: continue
             if any(set(ids).intersection(o['legs']) for o in self.orders.values()): continue
             quotes=[self.books.get(x) for x in ids]
             if not all(q and 0<=now-q[2]<=5 for q in quotes):
