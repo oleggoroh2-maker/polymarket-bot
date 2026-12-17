@@ -141,6 +141,26 @@ def multi_loop():
             STATE["multi_outcome"]=report
         time.sleep(60)
 
+def maintain_history(db):
+    # Only disposable scan samples. Never touch signals or paper databases.
+    free=shutil.disk_usage('/arb-data').free
+    db.execute('DELETE FROM samples WHERE observed_at<?',(time.time()-86400,))
+    db.commit()
+    pages=db.execute('PRAGMA page_count').fetchone()[0]
+    unused=db.execute('PRAGMA freelist_count').fetchone()[0]
+    page_size=db.execute('PRAGMA page_size').fetchone()[0]
+    live_bytes=(pages-unused)*page_size
+    result=dict(free_bytes=free,history_bytes=pages*page_size,reusable_bytes=unused*page_size,compaction='not_needed')
+    if pages and unused/pages>=.15:
+        # VACUUM requires temporary disk space; do not attempt on a full volume.
+        if free>=2*live_bytes+32*1024*1024:
+            db.execute('VACUUM')
+            result['compaction']='completed'
+        else:
+            result['compaction']='deferred_low_disk'
+    result['free_bytes']=shutil.disk_usage('/arb-data').free
+    return result
+
 def main():
     db=sqlite3.connect('/arb-data/history.sqlite3')
     db.execute('CREATE TABLE IF NOT EXISTS signals (id INTEGER PRIMARY KEY, observed_at REAL, payload TEXT)')
@@ -164,6 +184,7 @@ def main():
     refresh=0
     seen={}
     last_sample=0
+    last_maintenance=-1e12
     while True:
         started=time.monotonic()
         counts=dict(batch_errors=0,checked=0,stale=0,missing=0,best_quote_roi_pct=None,best_gross_roi_pct=None,gross_thresholds={str(t):0 for t in (0.5,1,2,3,5)})
@@ -198,6 +219,15 @@ def main():
             STATE['cycles']+=1
             STATE['errors']+=int(error is not None)+counts['batch_errors']
             summary={k:v for k,v in STATE.items() if k!='recent'}
+        if started-last_maintenance>=86400:
+            try:
+                maintenance=maintain_history(db)
+            except sqlite3.Error as exc:
+                db.rollback()
+                maintenance=dict(error=str(exc))
+            with LOCK:
+                STATE['storage_maintenance']=maintenance
+            last_maintenance=started
         free=shutil.disk_usage('/arb-data').free
         with LOCK:
             STATE['storage']=dict(free_bytes=free,history_paused=free<32*1024*1024)
