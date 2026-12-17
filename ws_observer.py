@@ -149,6 +149,8 @@ class MakerPaper:
         self.orders={}
         self.stats=dict(started=0,completed=0,expired=0,partial=0,invalidated=0)
         self.exposure=0.
+        self.partial_lots=[]
+        self.exit_estimates=[]
         self.committed=0.
         self.hypothetical_edge=0.
         self.diagnostics={}
@@ -160,7 +162,7 @@ class MakerPaper:
         import sqlite3
         with sqlite3.connect(self.db_path,timeout=5) as db:
             db.execute('CREATE TABLE IF NOT EXISTS maker_state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)')
-            db.execute('INSERT OR REPLACE INTO maker_state VALUES (1,?)',(json.dumps(dict(stats=self.stats,orders=self.orders,exposure=self.exposure,committed=self.committed,hypothetical_edge=self.hypothetical_edge)),))
+            db.execute('INSERT OR REPLACE INTO maker_state VALUES (1,?)',(json.dumps(dict(stats=self.stats,orders=self.orders,exposure=self.exposure,partial_lots=self.partial_lots,committed=self.committed,hypothetical_edge=self.hypothetical_edge)),))
     def restore(self):
         import sqlite3
         with sqlite3.connect(self.db_path,timeout=5) as db:
@@ -170,12 +172,18 @@ class MakerPaper:
             s=json.loads(row[0])
             self.stats.update(s['stats'])
             self.orders=s['orders']
+            self.partial_lots=s.get('partial_lots',[])
             self.exposure=s['exposure']; self.committed=s['committed']; self.hypothetical_edge=s['hypothetical_edge']
             self.reset()
+    def retain_partial(self,order):
+        for token,l in order['legs'].items():
+            if l['filled']>0:
+                self.partial_lots.append(dict(token=token,shares=l['filled'],cost=l['filled']*l['price']))
+                self.exposure+=l['filled']*l['price']
     def reset(self):
         self.stats['invalidated']+=len(self.orders)
         for order in self.orders.values():
-            self.exposure+=sum(l['filled']*l['price'] for l in order['legs'].values())
+            self.retain_partial(order)
         self.orders.clear()
         self.books.clear()
         self.levels.clear()
@@ -185,7 +193,7 @@ class MakerPaper:
         for mid,o in list(self.orders.items()):
             if now-o['start']>=30:
                 cost=sum(l['filled']*l['price'] for l in o['legs'].values())
-                self.exposure+=cost
+                self.retain_partial(o)
                 self.stats['expired']+=1
                 self.stats['partial']+=int(cost>0)
                 del self.orders[mid]
@@ -264,8 +272,30 @@ class MakerPaper:
             self.stats['started']+=1
             self.persist()
             if len(self.orders)>=10: break
+    def exit_mark(self):
+        # Mark only, no simulated liquidation; aggregate lots to avoid reusing depth.
+        now=time.monotonic()
+        totals={}
+        for lot in self.partial_lots:
+            t=lot['token']
+            q,c=totals.get(t,(0.,0.))
+            totals[t]=(q+lot['shares'],c+lot['cost'])
+        proceeds=covered=0.
+        for t,(q,c) in totals.items():
+            if now-self.book_stamps.get(t,-1e9)>5: continue
+            remaining=q
+            value=0.
+            for p,s in sorted(self.levels.get(t,{}).items(),reverse=True):
+                take=min(s,remaining)
+                value+=take*p
+                remaining-=take
+                if remaining<=1e-9: break
+            if remaining>1e-9: continue
+            proceeds+=value
+            covered+=c
+        return dict(exit_gross_value=proceeds,exit_covered_cost=covered,exit_unpriced_cost=max(0.,self.exposure-covered),exit_gross_pnl=proceeds-covered,exit_fees_verified=False)
     def status(self):
-        return dict(self.stats,active=len(self.orders),reserved=sum(o['cost'] for o in self.orders.values()),unresolved_partial_cost=self.exposure,completed_cost=self.committed,hypothetical_edge=self.hypothetical_edge,execution_enabled=False,persistent=True,diagnostics=dict(self.diagnostics))
+        return dict(self.stats,**self.exit_mark(),active=len(self.orders),reserved=sum(o['cost'] for o in self.orders.values()),unresolved_partial_cost=self.exposure,completed_cost=self.committed,hypothetical_edge=self.hypothetical_edge,execution_enabled=False,persistent=True,diagnostics=dict(self.diagnostics))
 
 class MultiObserver(Observer):
     def __init__(self):
