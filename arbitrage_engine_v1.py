@@ -7,6 +7,7 @@ from threading import Thread, Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 import sqlite3
+import shutil
 from ws_observer import Observer
 from multi_outcome import inspect_events
 from concurrent.futures import ThreadPoolExecutor
@@ -148,6 +149,13 @@ def main():
     STATE['opportunities']=db.execute('SELECT count(*) FROM signals').fetchone()[0]
     db.execute('CREATE INDEX IF NOT EXISTS samples_time ON samples(observed_at)')
     db.commit()
+    # Delete only regenerable scan samples, never signals or paper portfolios.
+    try:
+        db.execute('DELETE FROM samples WHERE observed_at<?',(time.time()-86400,))
+        db.commit()
+    except sqlite3.Error as exc:
+        db.rollback()
+        print('history cleanup deferred:',str(exc),flush=True)
     Thread(target=serve,daemon=True).start()
     Thread(target=multi_loop,daemon=True).start()
     observer=Observer()
@@ -155,6 +163,7 @@ def main():
     markets=[]
     refresh=0
     seen={}
+    last_sample=0
     while True:
         started=time.monotonic()
         counts=dict(batch_errors=0,checked=0,stale=0,missing=0,best_quote_roi_pct=None,best_gross_roi_pct=None,gross_thresholds={str(t):0 for t in (0.5,1,2,3,5)})
@@ -175,7 +184,8 @@ def main():
                         db.commit()
                         STATE['opportunities']+=1
                         STATE['recent']=( [dict(result,observed_at=time.time())]+STATE['recent'])[:100]
-        except (requests.RequestException,ValueError,KeyError,TypeError) as exc:
+        except (requests.RequestException,ValueError,KeyError,TypeError,sqlite3.Error) as exc:
+            db.rollback()
             error=type(exc).__name__
         windows={}
         for hours in (1,24,72):
@@ -188,10 +198,20 @@ def main():
             STATE['cycles']+=1
             STATE['errors']+=int(error is not None)+counts['batch_errors']
             summary={k:v for k,v in STATE.items() if k!='recent'}
-        db.execute('INSERT INTO samples VALUES (?,?)',(time.time(),json.dumps(summary)))
-        if summary['cycles']%120==1:
-            db.execute('DELETE FROM samples WHERE observed_at<?',(time.time()-7*86400,))
-        db.commit()
+        free=shutil.disk_usage('/arb-data').free
+        with LOCK:
+            STATE['storage']=dict(free_bytes=free,history_paused=free<32*1024*1024)
+        try:
+            if started-last_sample>=60:
+                db.execute('DELETE FROM samples WHERE observed_at<?',(time.time()-86400,))
+                if free>=32*1024*1024:
+                    compact={k:counts[k] for k in ('best_gross_roi_pct','best_quote_roi_pct','checked','gross_thresholds')}
+                    db.execute('INSERT INTO samples VALUES (?,?)',(time.time(),json.dumps(compact)))
+                db.commit()
+                last_sample=started
+        except sqlite3.Error as exc:
+            db.rollback()
+            print('history write deferred:',str(exc),flush=True)
         if error or summary['cycles']%12==1:
             print(json.dumps(summary),flush=True)
         time.sleep(max(0,5-(time.monotonic()-started)))
