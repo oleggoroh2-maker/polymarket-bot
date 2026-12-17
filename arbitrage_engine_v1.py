@@ -131,6 +131,8 @@ def multi_loop():
     session=requests.Session()
     while True:
         try:
+            from paper_tracker import settle_positions
+            settle_positions(session)
             report=inspect_events(session)
         except Exception as exc:
             report={"error":type(exc).__name__,"observed_at":time.time()}
