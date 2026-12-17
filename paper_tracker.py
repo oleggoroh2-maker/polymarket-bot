@@ -170,9 +170,42 @@ def verify(session,eid,title,tokens,prices,roi,source='rest'):
         db.execute('INSERT INTO observations(ts,payload) VALUES (?,?)',(record['observed_at'],json.dumps(record)))
     return record
 
+def settle_positions(session):
+    # Only final, explicitly resolved outcomes; never infer settlement from quotes.
+    with connect() as db:
+        pending=db.execute('SELECT event_id,payload FROM paper_positions WHERE settled_at IS NULL').fetchall()
+    for eid,payload in pending:
+        try:
+            record=json.loads(payload)
+            response=session.get('https://gamma-api.polymarket.com/events/'+eid,timeout=5)
+            response.raise_for_status()
+            event=response.json()
+            if event.get('closed') is not True: continue
+            outcomes={}
+            for m in event['markets']:
+                if m.get('closed') is not True or m.get('umaResolutionStatus')!='resolved': continue
+                ids=m['clobTokenIds']; prices=m['outcomePrices']
+                if isinstance(ids,str): ids=json.loads(ids)
+                if isinstance(prices,str): prices=json.loads(prices)
+                if len(ids)!=2 or len(prices)!=2: continue
+                values=list(map(float,prices))
+                if sorted(values)!=[0.,1.]: continue
+                outcomes.update(zip(map(str,ids),values))
+            tokens=list(map(str,record['tokens']))
+            if not all(t in outcomes for t in tokens): continue
+            shares=float(record['shares'])
+            if not math.isfinite(shares) or shares<=0: continue
+            payout=shares*sum(outcomes[t] for t in tokens)
+            with connect() as db:
+                db.execute('UPDATE paper_positions SET settled_at=?,payout=? WHERE event_id=? AND settled_at IS NULL',
+                           (time.time(),payout,eid))
+        except Exception:
+            continue
+
 def summary():
     with connect() as db:
         capital=portfolio(db)
+        positions=[dict(event_id=e,opened_at=o,cost=c,settled_at=s,payout=p) for e,o,c,s,p in db.execute('SELECT event_id,opened_at,cost,settled_at,payout FROM paper_positions ORDER BY opened_at DESC LIMIT 100')]
         count=db.execute('SELECT count(*) FROM observations').fetchone()[0]
         recent=[json.loads(r[0]) for r in db.execute('SELECT payload FROM observations ORDER BY id DESC LIMIT 20')]
         reasons=dict(db.execute("SELECT coalesce(json_extract(payload,'$.reason'),'UNKNOWN'),count(*) FROM observations GROUP BY 1"))
@@ -180,4 +213,4 @@ def summary():
         titles=dict(db.execute("SELECT json_extract(payload,'$.event_id'),max(json_extract(payload,'$.title')) FROM observations GROUP BY 1"))
         grouped=db.execute("SELECT json_extract(payload,'$.event_id'),count(*),min(ts),max(ts),max(json_extract(payload,'$.gross_roi')) FROM observations GROUP BY 1 ORDER BY max(ts) DESC LIMIT 100").fetchall()
     groups=[dict(event_id=r[0],title=titles.get(r[0]),count=r[1],first_seen=r[2],last_seen=r[3],best_gross=r[4]) for r in grouped]
-    return dict(rejection_counts=reasons,source_counts=sources,duplicates_suppressed=_suppressed,groups=groups,**capital,observations=count,recent=recent,execution_enabled=False)
+    return dict(rejection_counts=reasons,source_counts=sources,duplicates_suppressed=_suppressed,groups=groups,**capital,positions=positions,observations=count,recent=recent,execution_enabled=False)
