@@ -14,10 +14,29 @@ def connect():
     db.execute('CREATE TABLE IF NOT EXISTS observations (id INTEGER PRIMARY KEY, ts REAL, payload TEXT)')
     return db
 
+def payout_structure(event,tokens):
+    if event.get('negRisk') is not True or event.get('negRiskAugmented') is not False:
+        raise ValueError('PAYOUT_STRUCTURE_UNVERIFIED')
+    expected=[]
+    for m in event['markets']:
+        if m.get('negRisk') is not True or m.get('closed') is not False or m.get('acceptingOrders') is not True:
+            raise ValueError('PAYOUT_MARKET_INACTIVE_OR_UNVERIFIED')
+        ids=m['clobTokenIds']
+        outcomes=m['outcomes']
+        if isinstance(ids,str): ids=json.loads(ids)
+        if isinstance(outcomes,str): outcomes=json.loads(outcomes)
+        if len(ids)!=2 or len(outcomes)!=2 or set(outcomes)!={'Yes','No'}:
+            raise ValueError('PAYOUT_OUTCOMES_INVALID')
+        expected.append(str(ids[outcomes.index('Yes')]))
+    if len(expected)<3 or len(set(expected))!=len(expected) or sorted(expected)!=sorted(map(str,tokens)):
+        raise ValueError('PAYOUT_SET_INCOMPLETE')
+    return True
+
 def market_rates(session,eid,tokens):
     response=session.get('https://gamma-api.polymarket.com/events/'+str(eid),timeout=5)
     response.raise_for_status()
     event=response.json()
+    payout_structure(event,tokens)
     mapping={}
     for m in event['markets']:
         ids=m['clobTokenIds']
@@ -94,6 +113,7 @@ def verify(session,eid,title,tokens,prices,roi,source='rest'):
             scenarios[str(rate)]=dict(fee_usdc=fee,net_roi=100*(20/total-1),total_cost=total)
         record['fee_scenarios_unverified']=scenarios
         actual=market_rates(session,eid,tokens)
+        record['payout_structure_checked']=True
         record['market_fee_rates']=actual
         record['fee_source']='gamma_feeSchedule'
         fee=sum(round(q*rate*p*(1-p),5) for rate,leg in zip(actual,fills) for p,q in leg)
@@ -104,7 +124,7 @@ def verify(session,eid,title,tokens,prices,roi,source='rest'):
         if total>50: raise ValueError('STAKE_LIMIT_WITH_FEES')
         if record['net_roi']<2: raise ValueError('NET_BELOW_MINIMUM')
         if not record['strict_fresh']: raise ValueError('STALE_BOOKS')
-        record['reason']='PAYOUT_COMPLETENESS_UNVERIFIED'
+        record['reason']='PAYOUT_RULES_REVIEW_REQUIRED'
     except ValueError as exc:
         record['reason']=str(exc)[:120]
     except Exception as exc:
