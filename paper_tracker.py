@@ -12,7 +12,44 @@ DB='/arb-data/paper.sqlite3'
 def connect():
     db=sqlite3.connect(DB,timeout=10)
     db.execute('CREATE TABLE IF NOT EXISTS observations (id INTEGER PRIMARY KEY, ts REAL, payload TEXT)')
+    db.execute("""CREATE TABLE IF NOT EXISTS paper_positions (
+        event_id TEXT PRIMARY KEY, opened_at REAL NOT NULL,
+        cost REAL NOT NULL CHECK(cost>0 AND cost<=50),
+        payload TEXT NOT NULL, settled_at REAL, payout REAL CHECK(payout>=0))""")
+    db.commit()
     return db
+
+def portfolio(db):
+    count,opened,locked,pnl,spent=db.execute("""
+        SELECT count(*),coalesce(sum(settled_at IS NULL),0),
+        coalesce(sum(CASE WHEN settled_at IS NULL THEN cost ELSE 0 END),0),
+        coalesce(sum(CASE WHEN settled_at IS NOT NULL THEN payout-cost ELSE 0 END),0),
+        coalesce(sum(cost),0) FROM paper_positions
+    """).fetchone()
+    return dict(starting_balance=1000,cash=1000+pnl-locked,
+                locked_capital=locked,realized_pnl=pnl,open_positions=opened,
+                trades=count,settled_positions=count-opened,total_deployed=spent,
+                equity_at_cost=1000+pnl)
+
+def reserve_paper(db,record):
+    # Fail closed: no caller currently authorizes payout rules or fee semantics.
+    if record.get('payout_rules_verified') is not True or record.get('fee_semantics_verified') is not True or record.get('strict_fresh') is not True:
+        raise ValueError('PAPER_VERIFICATION_REQUIRED')
+    cost=float(record['total_cost'])
+    roi=float(record['net_roi'])
+    if not math.isfinite(cost) or not math.isfinite(roi) or not 0<cost<=50 or roi<2:
+        raise ValueError('PAPER_LIMIT')
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        p=portfolio(db)
+        if p['open_positions']>=10 or p['cash']<cost:
+            raise ValueError('PAPER_CAPITAL_LIMIT')
+        db.execute('INSERT INTO paper_positions(event_id,opened_at,cost,payload) VALUES (?,?,?,?)',
+                   (str(record['event_id']),time.time(),cost,json.dumps(record)))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
 def payout_structure(event,tokens):
     if event.get('negRisk') is not True or event.get('negRiskAugmented') is not False:
@@ -135,6 +172,7 @@ def verify(session,eid,title,tokens,prices,roi,source='rest'):
 
 def summary():
     with connect() as db:
+        capital=portfolio(db)
         count=db.execute('SELECT count(*) FROM observations').fetchone()[0]
         recent=[json.loads(r[0]) for r in db.execute('SELECT payload FROM observations ORDER BY id DESC LIMIT 20')]
         reasons=dict(db.execute("SELECT coalesce(json_extract(payload,'$.reason'),'UNKNOWN'),count(*) FROM observations GROUP BY 1"))
@@ -142,4 +180,4 @@ def summary():
         titles=dict(db.execute("SELECT json_extract(payload,'$.event_id'),max(json_extract(payload,'$.title')) FROM observations GROUP BY 1"))
         grouped=db.execute("SELECT json_extract(payload,'$.event_id'),count(*),min(ts),max(ts),max(json_extract(payload,'$.gross_roi')) FROM observations GROUP BY 1 ORDER BY max(ts) DESC LIMIT 100").fetchall()
     groups=[dict(event_id=r[0],title=titles.get(r[0]),count=r[1],first_seen=r[2],last_seen=r[3],best_gross=r[4]) for r in grouped]
-    return dict(rejection_counts=reasons,source_counts=sources,duplicates_suppressed=_suppressed,groups=groups,starting_balance=1000,cash=1000,realized_pnl=0,open_positions=0,trades=0,observations=count,recent=recent,execution_enabled=False)
+    return dict(rejection_counts=reasons,source_counts=sources,duplicates_suppressed=_suppressed,groups=groups,**capital,observations=count,recent=recent,execution_enabled=False)
