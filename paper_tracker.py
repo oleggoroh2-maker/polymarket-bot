@@ -9,6 +9,27 @@ def connect():
     db.execute('CREATE TABLE IF NOT EXISTS observations (id INTEGER PRIMARY KEY, ts REAL, payload TEXT)')
     return db
 
+def market_rates(session,eid,tokens):
+    response=session.get('https://gamma-api.polymarket.com/events/'+str(eid),timeout=5)
+    response.raise_for_status()
+    event=response.json()
+    mapping={}
+    for m in event['markets']:
+        ids=m['clobTokenIds']
+        if isinstance(ids,str): ids=json.loads(ids)
+        if not set(map(str,ids)).intersection(tokens): continue
+        if m.get('feesEnabled') is False:
+            rate=0.
+        else:
+            schedule=m.get('feeSchedule') or {}
+            if m.get('feesEnabled') is not True or schedule.get('exponent')!=1 or schedule.get('takerOnly') is not True:
+                raise ValueError('FEE_SCHEDULE_UNVERIFIED')
+            rate=float(schedule['rate'])
+            if not math.isfinite(rate) or not 0<=rate<=1: raise ValueError('INVALID_FEE_SCHEDULE')
+        for t in ids: mapping[str(t)]=rate
+    if not all(t in mapping for t in tokens): raise ValueError('FEE_SCHEDULE_MISSING')
+    return [mapping[t] for t in tokens]
+
 def verify(session,eid,title,tokens,prices,roi,source='rest'):
     record=dict(source=source,event_id=eid,title=title,tokens=tokens,prices=prices,gross_roi=roi,observed_at=time.time(),status='REJECTED')
     try:
@@ -56,9 +77,16 @@ def verify(session,eid,title,tokens,prices,roi,source='rest'):
             total=sum(costs)+fee
             scenarios[str(rate)]=dict(fee_usdc=fee,net_roi=100*(20/total-1),total_cost=total)
         record['fee_scenarios_unverified']=scenarios
-        if any(r!=0 for r in rates): raise ValueError('FEE_RATE_MAPPING_UNVERIFIED')
-        record['fee_usdc']=0
-        record['net_roi']=record['depth_gross_roi']
+        actual=market_rates(session,eid,tokens)
+        record['market_fee_rates']=actual
+        record['fee_source']='gamma_feeSchedule'
+        fee=sum(round(q*rate*p*(1-p),5) for rate,leg in zip(actual,fills) for p,q in leg)
+        total=sum(costs)+fee
+        record['fee_usdc']=fee
+        record['net_roi']=100*(20/total-1)
+        record['total_cost']=total
+        if total>50: raise ValueError('STAKE_LIMIT_WITH_FEES')
+        if record['net_roi']<2: raise ValueError('NET_BELOW_MINIMUM')
         if not record['strict_fresh']: raise ValueError('STALE_BOOKS')
         record['reason']='PAYOUT_COMPLETENESS_UNVERIFIED'
     except ValueError as exc:
