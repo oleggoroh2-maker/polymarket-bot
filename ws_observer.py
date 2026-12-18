@@ -263,6 +263,7 @@ class MakerPaper:
                     except (KeyError,ValueError,TypeError):
                         self.books.pop(token,None)
                         self.levels.pop(token,None)
+                        self.book_stamps[token]=now
                         self.count('BOOK_DESYNC')
                 if not affected: return
                 t=next(iter(affected))
@@ -359,6 +360,36 @@ class MultiObserver(Observer):
             self.groups=new
             self.pairs={t:True for ids in new.values() for t in ids}
             self.ids=tuple(sorted(self.pairs))
+
+    def seed_multi(self,books,requested_at):
+        # Strict REST recovery only. Never replace a WS update received during the request.
+        with self.lock:
+            now=time.monotonic()
+            if not self.state['connected'] or requested_at<self.connected_at or now-requested_at>2: return
+            for t,b in books.items():
+                if t not in self.pairs: continue
+                try:
+                    age=time.time()-float(b['timestamp'])/1000
+                    if not 0<=age<=5: continue
+                    stamp=now-age
+                    asks=[float(x['price']) for x in b['asks'] if float(x['size'])>0 and 0<float(x['price'])<1]
+                    bids={float(x['price']):float(x['size']) for x in b['bids'] if 0<float(x['price'])<1 and 0<float(x['size'])<1e12}
+                    prev=self.quotes.get(t)
+                    if not prev or prev[1]<min(requested_at,stamp):
+                        if asks: self.quotes[t]=(min(asks),stamp)
+                        else: self.quotes.pop(t,None)
+                    old=self.maker.book_stamps.get(t,-1e9)
+                    if old<min(requested_at,stamp):
+                        self.maker.levels[t]=bids
+                        self.maker.book_stamps[t]=stamp
+                        if bids:
+                            p=max(bids)
+                            self.maker.books[t]=(p,bids[p],stamp)
+                        else: self.maker.books.pop(t,None)
+                        self.maker.count('REST_BOOK_RECOVERED')
+                except (KeyError,ValueError,TypeError): continue
+            self.state_extra['quote_tokens']=len(self.quotes)
+            self.evaluate_groups(now)
 
     def evaluate_groups(self,now):
         fresh=positive=0
