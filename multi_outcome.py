@@ -64,6 +64,7 @@ def inspect_events(session):
             response=session.post("https://clob.polymarket.com/books",json=[{"token_id":t} for t in tokens],timeout=8)
             response.raise_for_status()
             books={str(b["asset_id"]):b for b in response.json()}
+            observer.seed_multi(books,requested)
         except (requests.RequestException,ValueError,KeyError,TypeError):
             batch_errors+=1
             continue
