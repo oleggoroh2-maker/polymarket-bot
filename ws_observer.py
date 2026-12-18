@@ -167,7 +167,8 @@ class ShardedObserver:
 
 class MakerPaper:
     """Conservative queue experiment. Never submits orders."""
-    def __init__(self,db_path='/arb-data/maker.sqlite3'):
+    def __init__(self,db_path='/arb-data/maker.sqlite3',ttl=30):
+        self.ttl=ttl
         self.books={}
         self.levels={}
         self.book_stamps={}
@@ -216,7 +217,7 @@ class MakerPaper:
         self.persist()
     def tick(self,event,groups,now):
         for mid,o in list(self.orders.items()):
-            if now-o['start']>=30:
+            if now-o['start']>=self.ttl:
                 cost=sum(l['filled']*l['price'] for l in o['legs'].values())
                 self.retain_partial(o)
                 self.stats['expired']+=1
@@ -328,9 +329,24 @@ class MakerPaper:
     def status(self):
         return dict(self.stats,**self.exit_mark(),active=len(self.orders),reserved=sum(o['cost'] for o in self.orders.values()),unresolved_partial_cost=self.exposure,completed_cost=self.committed,hypothetical_edge=self.hypothetical_edge,execution_enabled=False,persistent=True,diagnostics=dict(self.diagnostics))
 
+class MakerExperiments:
+    """Independent counterfactual portfolios; never aggregate simulated fills."""
+    def __init__(self):
+        self.variants={'A':MakerPaper()}
+        for name,ttl in [('B',120),('C',300),('D',900)]:
+            self.variants[name]=MakerPaper('/arb-data/maker_'+name.lower()+'.sqlite3',ttl)
+    def reset(self):
+        for m in self.variants.values(): m.reset()
+    def tick(self,event,groups,now):
+        for m in self.variants.values(): m.tick(event,groups,now)
+    def status(self):
+        return dict(self.variants['A'].status(),variants={k:dict(m.status(),ttl_seconds=m.ttl) for k,m in self.variants.items()})
+    def __getattr__(self,name):
+        return getattr(self.variants['A'],name)
+
 class MultiObserver(Observer):
     def __init__(self):
-        self.maker=MakerPaper()
+        self.maker=MakerExperiments()
         self.groups={}
         self.titles={}
         self.pending=__import__('queue').Queue(maxsize=100)
@@ -378,15 +394,16 @@ class MultiObserver(Observer):
                     if not prev or prev[1]<min(requested_at,stamp):
                         if asks: self.quotes[t]=(min(asks),stamp)
                         else: self.quotes.pop(t,None)
-                    old=self.maker.book_stamps.get(t,-1e9)
-                    if old<min(requested_at,stamp):
-                        self.maker.levels[t]=bids
-                        self.maker.book_stamps[t]=stamp
-                        if bids:
-                            p=max(bids)
-                            self.maker.books[t]=(p,bids[p],stamp)
-                        else: self.maker.books.pop(t,None)
-                        self.maker.count('REST_BOOK_RECOVERED')
+                    for maker in self.maker.variants.values():
+                        old=maker.book_stamps.get(t,-1e9)
+                        if old<min(requested_at,stamp):
+                            maker.levels[t]=dict(bids)
+                            maker.book_stamps[t]=stamp
+                            if bids:
+                                p=max(bids)
+                                maker.books[t]=(p,bids[p],stamp)
+                            else: maker.books.pop(t,None)
+                            maker.count('REST_BOOK_RECOVERED')
                 except (KeyError,ValueError,TypeError): continue
             self.state_extra['quote_tokens']=len(self.quotes)
             self.evaluate_groups(now)
