@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 import sqlite3
 import shutil
-from ws_observer import Observer
+from ws_observer import ShardedObserver
 from multi_outcome import inspect_events
 from concurrent.futures import ThreadPoolExecutor
 
@@ -189,7 +189,7 @@ def main():
         print('history cleanup deferred:',str(exc),flush=True)
     Thread(target=serve,daemon=True).start()
     Thread(target=multi_loop,daemon=True).start()
-    observer=Observer()
+    observer=ShardedObserver()
     session=requests.Session()
     markets=[]
     refresh=0
