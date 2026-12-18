@@ -140,6 +140,31 @@ class Observer:
                     except Exception: pass
             time.sleep(3 if reason=='subscription_change' else min(30,3+reasons.get(reason,0)))
 
+class ShardedObserver:
+    """Keep binary pairs together across four independent public feeds."""
+    def __init__(self):
+        self.shards=[Observer() for _ in range(4)]
+    def subscribe(self,markets):
+        import zlib
+        buckets=[[] for _ in self.shards]
+        for mid,ids in markets:
+            buckets[zlib.crc32(str(mid).encode())%len(buckets)].append((mid,ids))
+        for observer,bucket in zip(self.shards,buckets):
+            observer.subscribe(bucket)
+    def seed(self,books,requested_at):
+        for observer in self.shards: observer.seed(books,requested_at)
+    def status(self):
+        rows=[s.status() for s in self.shards]
+        result={k:sum(r.get(k,0) for r in rows) for k in ('messages','books','changes','reconnects','subscribed','quote_tokens','paired_markets','fresh_tokens','fresh_pairs','gross_positive_events')}
+        for k in ('best_live_gross','longest_observed_seconds','last_message'):
+            result[k]=max((r[k] for r in rows if r.get(k) is not None),default=None)
+        reasons={}
+        for r in rows:
+            for k,v in r.get('disconnect_reasons',{}).items(): reasons[k]=reasons.get(k,0)+v
+        result.update(connected=all(r['connected'] for r in rows),connected_shards=sum(r['connected'] for r in rows),shard_count=len(rows),disconnect_reasons=reasons)
+        return result
+
+
 class MakerPaper:
     """Conservative queue experiment. Never submits orders."""
     def __init__(self,db_path='/arb-data/maker.sqlite3'):
